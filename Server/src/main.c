@@ -19,12 +19,17 @@
 #include <mosquitto.h>
 #include "model_params.h"
 #include "semg_features.h"
+#include "semg_dsp.h"
 #include "tflite_weights.h"
 
 #define MQTT_DEFAULT_HOST       "127.0.0.1"
 #define MQTT_DEFAULT_PORT       1883
 #define HTTP_DEFAULT_PORT       8080
+#define UDP_DEFAULT_PORT        5005
 #define MQTT_KEEPALIVE_SEC      60
+
+#define SEMG_STEP_SIZE          25
+#define SEMG_SCALE_V_PER_UNIT   (1.0 / 113.6)
 
 #define MQTT_TOPIC_SUB_FEAT     "semg/v1/+/features"
 #define MQTT_TOPIC_SUB_ENDDEV   "semg/v1/end_device/+/status"
@@ -174,6 +179,23 @@ typedef struct {
     /* Closed-loop ACK and Calibration */
     cmd_tracker_t cmd_tracker;
     calib_engine_t calib;
+
+    /* Direct ESP32 Wi-Fi UDP + Real-time DSP Engine */
+    char server_ip[32];
+    int udp_port;
+    char esp_ip[32];
+    time_t esp_last_seen;
+    uint32_t udp_packets_rx;
+    uint32_t udp_samples_sec_acc;
+    uint64_t udp_rate_tick_ms;
+    int udp_rate_hz;
+    int esp_mode;
+
+    semg_dsp_bank_t dsp_bank;
+    float dsp_ring[SEMG_WINDOW_SIZE][SEMG_NUM_CHANNELS];
+    int dsp_ring_head;
+    uint32_t dsp_total_samples;
+    int udp_seq;
 
     /* SSE Clients */
 #ifdef _WIN32
@@ -470,11 +492,16 @@ static int post_process_vote(server_ctx_t* ctx, int* out_best_cls, float* out_co
 
 /* SSE Broadcast function */
 #ifdef _WIN32
-static void broadcast_sse(server_ctx_t* ctx, const char* json_data) {
+static void broadcast_sse_event(server_ctx_t* ctx, const char* event_name, const char* json_data) {
     if (ctx->num_sse_clients == 0) return;
 
-    char msg[16384];
-    int len = snprintf(msg, sizeof(msg), "data: %s\n\n", json_data);
+    static char msg[32768];
+    int len = 0;
+    if (event_name != NULL && event_name[0] != '\0') {
+        len = snprintf(msg, sizeof(msg), "event: %s\ndata: %s\n\n", event_name, json_data);
+    } else {
+        len = snprintf(msg, sizeof(msg), "data: %s\n\n", json_data);
+    }
     if (len <= 0 || len >= (int)sizeof(msg)) return;
 
     for (int i = 0; i < ctx->num_sse_clients; ) {
@@ -489,6 +516,10 @@ static void broadcast_sse(server_ctx_t* ctx, const char* json_data) {
         }
     }
 }
+
+static void broadcast_sse(server_ctx_t* ctx, const char* json_data) {
+    broadcast_sse_event(ctx, NULL, json_data);
+}
 #endif
 
 /* Build complete JSON state */
@@ -498,7 +529,7 @@ static void build_state_json(server_ctx_t* ctx, char* buf, size_t max_len);
 static void push_state_via_sse(server_ctx_t* ctx) {
 #ifdef _WIN32
     if (ctx->num_sse_clients > 0) {
-        static char sse_buf[24576];
+        static char sse_buf[28672];
         build_state_json(ctx, sse_buf, sizeof(sse_buf));
         broadcast_sse(ctx, sse_buf);
     }
@@ -509,7 +540,7 @@ static void push_state_via_sse(server_ctx_t* ctx) {
 
 /* Closed-Loop Publish Command to End Device */
 static void publish_gesture_command(server_ctx_t* ctx, int seq, int gesture_id, float conf) {
-    if (ctx->mosq == NULL || gesture_id < 0 || gesture_id >= SEMG_NUM_CLASSES) return;
+    if (gesture_id < 0 || gesture_id >= SEMG_NUM_CLASSES) return;
 
     ctx->cmd_tracker.cmd_id++;
     ctx->cmd_tracker.gesture_id = gesture_id;
@@ -518,25 +549,27 @@ static void publish_gesture_command(server_ctx_t* ctx, int seq, int gesture_id, 
     ctx->cmd_tracker.status = CMD_STATE_DISPATCHED;
     ctx->cmd_tracker.exec_time_ms = 0;
 
-    char out_json[256];
-    int len = snprintf(out_json, sizeof(out_json),
-                       "{\"cmd_id\":%d,\"seq\":%d,\"gesture_id\":%d,\"label\":\"%s\",\"action\":\"%s\",\"conf\":%.3f}",
-                       ctx->cmd_tracker.cmd_id, seq, gesture_id, SEMG_GESTURE_LABELS[gesture_id],
-                       ctx->gesture_actions[gesture_id], conf);
+    if (ctx->mosq != NULL) {
+        char out_json[256];
+        int len = snprintf(out_json, sizeof(out_json),
+                           "{\"cmd_id\":%d,\"seq\":%d,\"gesture_id\":%d,\"label\":\"%s\",\"action\":\"%s\",\"conf\":%.3f}",
+                           ctx->cmd_tracker.cmd_id, seq, gesture_id, SEMG_GESTURE_LABELS[gesture_id],
+                           ctx->gesture_actions[gesture_id], conf);
 
-    if (len > 0 && len < (int)sizeof(out_json)) {
-        if (mosquitto_publish(ctx->mosq, NULL, MQTT_TOPIC_PUB_CMD, len, out_json, 1, false) == MOSQ_ERR_SUCCESS) {
-            ctx->total_tx_commands++;
-            printf("  >>> [ACTION PUBLISHED] cmd_id=%d | %s -> %s\n", ctx->cmd_tracker.cmd_id, MQTT_TOPIC_PUB_CMD, out_json);
-            for (int i = 0; i < MAX_DEVICES; i++) {
-                if (ctx->devices[i].active && ctx->devices[i].role == DEV_ROLE_END_DEVICE) {
-                    snprintf(ctx->devices[i].last_status, sizeof(ctx->devices[i].last_status),
-                             "%s (DISPATCHED)", ctx->gesture_actions[gesture_id]);
+        if (len > 0 && len < (int)sizeof(out_json)) {
+            if (mosquitto_publish(ctx->mosq, NULL, MQTT_TOPIC_PUB_CMD, len, out_json, 1, false) == MOSQ_ERR_SUCCESS) {
+                ctx->total_tx_commands++;
+                printf("  >>> [ACTION PUBLISHED] cmd_id=%d | %s -> %s\n", ctx->cmd_tracker.cmd_id, MQTT_TOPIC_PUB_CMD, out_json);
+                for (int i = 0; i < MAX_DEVICES; i++) {
+                    if (ctx->devices[i].active && ctx->devices[i].role == DEV_ROLE_END_DEVICE) {
+                        snprintf(ctx->devices[i].last_status, sizeof(ctx->devices[i].last_status),
+                                 "%s (DISPATCHED)", ctx->gesture_actions[gesture_id]);
+                    }
                 }
             }
-            push_state_via_sse(ctx);
         }
     }
+    push_state_via_sse(ctx);
 }
 
 static void extract_topic_device_id(const char* topic, int token_index, char* out_id, size_t max_len) {
@@ -660,13 +693,7 @@ static void apply_calibration(server_ctx_t* ctx) {
     }
 }
 
-static void process_incoming_features(server_ctx_t* ctx, const char* dev_id, const char* payload, int payload_len) {
-    int seq = 0;
-    if (parse_feature_payload(payload, payload_len, &seq, ctx->raw_features) != 0) {
-        fprintf(stderr, "[WARN] Invalid JSON feature payload from %s\n", dev_id);
-        return;
-    }
-
+static void run_inference_on_raw_features(server_ctx_t* ctx, const char* dev_id, int seq) {
     ctx->total_rx_packets++;
     ctx->last_seq = seq;
     snprintf(ctx->last_sensor_id, sizeof(ctx->last_sensor_id), "%s", dev_id);
@@ -698,6 +725,15 @@ static void process_incoming_features(server_ctx_t* ctx, const char* dev_id, con
     } else {
         push_state_via_sse(ctx);
     }
+}
+
+static void process_incoming_features(server_ctx_t* ctx, const char* dev_id, const char* payload, int payload_len) {
+    int seq = 0;
+    if (parse_feature_payload(payload, payload_len, &seq, ctx->raw_features) != 0) {
+        fprintf(stderr, "[WARN] Invalid JSON feature payload from %s\n", dev_id);
+        return;
+    }
+    run_inference_on_raw_features(ctx, dev_id, seq);
 }
 
 /* Handle Inbound End Device ACK */
@@ -890,8 +926,13 @@ static void build_state_json(server_ctx_t* ctx, char* buf, size_t max_len) {
         calib_progress = 100;
     }
 
+    bool esp_online = (ctx->esp_last_seen > 0) && (difftime(now, ctx->esp_last_seen) <= 3.0);
+
     offset += snprintf(buf + offset, max_len - (size_t)offset,
         "{"
+        "\"server_ip\":\"%s\","
+        "\"udp_port\":%d,"
+        "\"esp\":{\"online\":%s,\"ip\":\"%s\",\"packets\":%u,\"rate_hz\":%d,\"mode\":%d},"
         "\"mqtt_connected\":%s,"
         "\"engine\":\"%s\","
         "\"uptime_sec\":%ld,"
@@ -909,6 +950,13 @@ static void build_state_json(server_ctx_t* ctx, char* buf, size_t max_len) {
         "\"stable_gesture\":%d,\"stable_label\":\"%s\","
         "\"probs\":[%.4f,%.4f,%.4f,%.4f],"
         "\"features\":[",
+        ctx->server_ip[0] ? ctx->server_ip : "127.0.0.1",
+        ctx->udp_port,
+        esp_online ? "true" : "false",
+        ctx->esp_ip[0] ? ctx->esp_ip : "0.0.0.0",
+        ctx->udp_packets_rx,
+        esp_online ? ctx->udp_rate_hz : 0,
+        ctx->esp_mode,
         ctx->mqtt_connected ? "true" : "false",
         ctx->tflite.use_dll ? "TFLite C API DLL" : "Built-in C TFLite Engine",
         (long)difftime(now, ctx->start_time),
@@ -1177,6 +1225,168 @@ static SOCKET init_http_server(int port) {
     }
     return srv;
 }
+
+static void detect_local_lan_ip(char out_ip[32]) {
+    snprintf(out_ip, 32, "127.0.0.1");
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return;
+
+    struct sockaddr_in remote;
+    memset(&remote, 0, sizeof(remote));
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(80);
+    remote.sin_addr.s_addr = inet_addr("8.8.8.8");
+
+    if (connect(s, (struct sockaddr*)&remote, sizeof(remote)) == 0) {
+        struct sockaddr_in local;
+        int len = sizeof(local);
+        if (getsockname(s, (struct sockaddr*)&local, &len) == 0) {
+            const char* ip = inet_ntoa(local.sin_addr);
+            if (ip != NULL && ip[0] != '\0') {
+                snprintf(out_ip, 32, "%s", ip);
+            }
+        }
+    }
+    closesocket(s);
+}
+
+static SOCKET init_udp_server(int port) {
+    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == INVALID_SOCKET) return INVALID_SOCKET;
+
+    int opt = 1;
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+
+    int rcv_buf = 262144;
+    setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char*)&rcv_buf, sizeof(rcv_buf));
+
+    u_long nonblock = 1;
+    ioctlsocket(sock, FIONBIO, &nonblock);
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((u_short)port);
+
+    if (bind(sock, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+    return sock;
+}
+
+static void drain_udp_packets(server_ctx_t* ctx, SOCKET udp_sock) {
+    if (udp_sock == INVALID_SOCKET) return;
+
+    char pkt[2048];
+    static char wave_json[4096];
+    float ordered_win[SEMG_WINDOW_SIZE][SEMG_NUM_CHANNELS];
+
+    for (int iter = 0; iter < 16; iter++) {
+        struct sockaddr_in sender;
+        int sender_len = sizeof(sender);
+        int n = recvfrom(udp_sock, pkt, (int)sizeof(pkt) - 1, 0,
+                         (struct sockaddr*)&sender, &sender_len);
+        if (n <= 0) break;
+        pkt[n] = '\0';
+
+        const char* sender_ip = inet_ntoa(sender.sin_addr);
+        if (sender_ip != NULL) {
+            if (strcmp(ctx->esp_ip, sender_ip) != 0) {
+                snprintf(ctx->esp_ip, sizeof(ctx->esp_ip), "%s", sender_ip);
+                printf("[UDP] ESP32 streaming connected from %s:%d\n", sender_ip, ntohs(sender.sin_port));
+            }
+        }
+        ctx->esp_last_seen = time(NULL);
+        ctx->udp_packets_rx++;
+
+        int wave_off = snprintf(wave_json, sizeof(wave_json), "{\"w\":[");
+        int wave_cnt = 0;
+
+        char* line = pkt;
+        while (*line != '\0') {
+            char* nl = strchr(line, '\n');
+            if (nl != NULL) *nl = '\0';
+
+            /* Strip trailing \r */
+            size_t llen = strlen(line);
+            if (llen > 0 && line[llen - 1] == '\r') {
+                line[llen - 1] = '\0';
+            }
+
+            if (strcmp(line, "#M0") == 0) {
+                ctx->esp_mode = 0;
+            } else if (strcmp(line, "#M1") == 0) {
+                ctx->esp_mode = 1;
+            } else if (line[0] != '\0' && line[0] != '#') {
+                char* end1 = NULL;
+                char* end2 = NULL;
+                double v0 = strtod(line, &end1);
+                if (end1 != NULL && *end1 == ',') {
+                    double v1 = strtod(end1 + 1, &end2);
+                    if (end2 != NULL && *end2 == ',') {
+                        double v2 = strtod(end2 + 1, NULL);
+
+                        /* Convert #M1 (0.1 uV) or #M0 (mV) -> dataset unit */
+                        double factor = (ctx->esp_mode == 0) ? 1e-3 : 1e-7;
+                        double in_3ch[SEMG_NUM_CHANNELS] = {
+                            (v0 * factor) / SEMG_SCALE_V_PER_UNIT,
+                            (v1 * factor) / SEMG_SCALE_V_PER_UNIT,
+                            (v2 * factor) / SEMG_SCALE_V_PER_UNIT
+                        };
+
+                        float filt_3ch[SEMG_NUM_CHANNELS];
+                        semg_dsp_step(&ctx->dsp_bank, in_3ch, filt_3ch);
+
+                        /* Convert filtered dataset unit back to physical uV RTI for oscilloscope */
+                        const float unit_to_uv = (float)(SEMG_SCALE_V_PER_UNIT * 1e6);
+                        float u0 = filt_3ch[0] * unit_to_uv;
+                        float u1 = filt_3ch[1] * unit_to_uv;
+                        float u2 = filt_3ch[2] * unit_to_uv;
+
+                        if (ctx->num_sse_clients > 0 && (size_t)wave_off < sizeof(wave_json) - 48) {
+                            wave_off += snprintf(wave_json + wave_off, sizeof(wave_json) - (size_t)wave_off,
+                                                 "%s[%.1f,%.1f,%.1f]", (wave_cnt > 0) ? "," : "", u0, u1, u2);
+                            wave_cnt++;
+                        }
+
+                        /* Push into 200-sample circular window */
+                        int h = ctx->dsp_ring_head;
+                        ctx->dsp_ring[h][0] = filt_3ch[0];
+                        ctx->dsp_ring[h][1] = filt_3ch[1];
+                        ctx->dsp_ring[h][2] = filt_3ch[2];
+                        ctx->dsp_ring_head = (h + 1) % SEMG_WINDOW_SIZE;
+                        ctx->dsp_total_samples++;
+                        ctx->udp_samples_sec_acc++;
+
+                        if (ctx->dsp_total_samples >= SEMG_WINDOW_SIZE &&
+                            ((ctx->dsp_total_samples - SEMG_WINDOW_SIZE) % SEMG_STEP_SIZE) == 0) {
+                            int start = ctx->dsp_ring_head;
+                            for (int i = 0; i < SEMG_WINDOW_SIZE; i++) {
+                                int idx = (start + i) % SEMG_WINDOW_SIZE;
+                                ordered_win[i][0] = ctx->dsp_ring[idx][0];
+                                ordered_win[i][1] = ctx->dsp_ring[idx][1];
+                                ordered_win[i][2] = ctx->dsp_ring[idx][2];
+                            }
+                            semg_extract_15_features(ordered_win, ctx->raw_features);
+                            ctx->udp_seq++;
+                            run_inference_on_raw_features(ctx, "esp32_wifi", ctx->udp_seq);
+                        }
+                    }
+                }
+            }
+
+            if (nl == NULL) break;
+            line = nl + 1;
+        }
+
+        if (wave_cnt > 0 && ctx->num_sse_clients > 0) {
+            snprintf(wave_json + wave_off, sizeof(wave_json) - (size_t)wave_off, "]}");
+            broadcast_sse_event(ctx, "wave", wave_json);
+        }
+    }
+}
 #endif
 
 int main(int argc, char* argv[]) {
@@ -1191,6 +1401,10 @@ int main(int argc, char* argv[]) {
     g_ctx.conf_threshold = 0.75f;
     g_ctx.vote_window = 5;
     g_ctx.last_published_gesture = -1;
+    g_ctx.udp_port = UDP_DEFAULT_PORT;
+    g_ctx.esp_mode = 1;
+    g_ctx.udp_rate_tick_ms = get_tick_ms();
+    semg_dsp_init(&g_ctx.dsp_bank);
 
     for (int ch = 0; ch < SEMG_NUM_CHANNELS; ch++) {
         g_ctx.calib.channel_gain[ch] = 1.0f;
@@ -1219,6 +1433,8 @@ int main(int argc, char* argv[]) {
             broker_port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--http-port") == 0 && i + 1 < argc) {
             http_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--udp-port") == 0 && i + 1 < argc) {
+            g_ctx.udp_port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
             model_path = argv[++i];
         }
@@ -1246,10 +1462,17 @@ int main(int argc, char* argv[]) {
 
 #ifdef _WIN32
     SOCKET http_srv = init_http_server(http_port);
+    detect_local_lan_ip(g_ctx.server_ip);
+    SOCKET udp_srv = init_udp_server(g_ctx.udp_port);
     if (http_srv != INVALID_SOCKET) {
-        printf("[GUI] Web Dashboard active at: http://localhost:%d (SSE Stream enabled)\n", http_port);
+        printf("[GUI] Web Dashboard active at: http://localhost:%d (PC LAN IP: %s)\n", http_port, g_ctx.server_ip);
     } else {
         fprintf(stderr, "[WARN] Could not bind HTTP port %d\n", http_port);
+    }
+    if (udp_srv != INVALID_SOCKET) {
+        printf("[UDP] Listening for ESP32 Wi-Fi sEMG stream on 0.0.0.0:%d (1000 Hz DSP + AI ready)\n", g_ctx.udp_port);
+    } else {
+        fprintf(stderr, "[WARN] Could not bind UDP port %d (close other UDP listeners!)\n", g_ctx.udp_port);
     }
 #endif
 
@@ -1274,15 +1497,26 @@ int main(int argc, char* argv[]) {
     }
 
     while (g_running) {
-        rc = mosquitto_loop(g_ctx.mosq, 20, 1);
+        rc = mosquitto_loop(g_ctx.mosq, 4, 1);
         if (g_running && rc != MOSQ_ERR_SUCCESS) {
             static time_t last_retry = 0;
             time_t now = time(NULL);
-            if (difftime(now, last_retry) >= 2.0) {
+            if (difftime(now, last_retry) >= 3.0) {
                 last_retry = now;
                 mosquitto_reconnect(g_ctx.mosq);
             }
         }
+
+#ifdef _WIN32
+        drain_udp_packets(&g_ctx, udp_srv);
+
+        uint64_t now_tick = get_tick_ms();
+        if (now_tick - g_ctx.udp_rate_tick_ms >= 1000) {
+            g_ctx.udp_rate_hz = (int)((g_ctx.udp_samples_sec_acc * 1000ULL) / (now_tick - g_ctx.udp_rate_tick_ms));
+            g_ctx.udp_samples_sec_acc = 0;
+            g_ctx.udp_rate_tick_ms = now_tick;
+        }
+#endif
 
         /* Check for Command ACK Timeout */
         if (g_ctx.cmd_tracker.status == CMD_STATE_DISPATCHED || g_ctx.cmd_tracker.status == CMD_STATE_EXECUTING) {
@@ -1323,6 +1557,7 @@ int main(int argc, char* argv[]) {
         closesocket(g_ctx.sse_clients[i]);
     }
     if (http_srv != INVALID_SOCKET) closesocket(http_srv);
+    if (udp_srv != INVALID_SOCKET) closesocket(udp_srv);
     WSACleanup();
 #endif
     mosquitto_disconnect(g_ctx.mosq);

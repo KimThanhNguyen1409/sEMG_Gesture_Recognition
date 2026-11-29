@@ -1,18 +1,206 @@
 /* ==========================================================================
-   sEMG IoT Control Center — Production Frontend Controller (Vanilla JS)
-   Real-time SSE (<2ms), 2-Step MVC Calibration, Closed-Loop ACK Stepper
+   sEMG Gesture Studio — Real-Time 3-CH Oscilloscope, AI Gesture & Web Serial
    ========================================================================== */
 
 const API_BASE = window.location.protocol === 'file:' ? 'http://127.0.0.1:8080' : '';
-const RADIAL_CIRCUMFERENCE = 263.89; // 2 * PI * 42
+const RADIAL_CIRCUMFERENCE = 263.89;
 
 let isConfigSynced = false;
+let isServerIpSynced = false;
 let simSequence = 100;
-let currentCmdId = 0;
 let eventSource = null;
 let pollingTimer = null;
 
-// SVG Icons cho 4 Cử chỉ Bàn tay (Chuẩn giải phẫu y sinh)
+/* ==========================================================================
+   1. REAL-TIME 3-CHANNEL OSCILLOSCOPE BUFFER & RENDERER (60 FPS CANVAS)
+   ========================================================================== */
+let scopeMaxSamples = 3000;   // 3 seconds @ 1000 Hz
+let scopeFixedScale = 0;      // 0 = Auto Scale, >0 = +/- uV
+let scopePaused = false;
+
+let chBuf = [
+  new Float32Array(3000),
+  new Float32Array(3000),
+  new Float32Array(3000)
+];
+let scopeWriteIdx = 0;
+let scopeSampleCount = 0;
+
+function pushWaveSamples(samplesArray) {
+  if (scopePaused || !Array.isArray(samplesArray)) return;
+  const len = chBuf[0].length;
+  for (let i = 0; i < samplesArray.length; i++) {
+    const s = samplesArray[i];
+    if (!s || s.length < 3) continue;
+    chBuf[0][scopeWriteIdx] = s[0];
+    chBuf[1][scopeWriteIdx] = s[1];
+    chBuf[2][scopeWriteIdx] = s[2];
+    scopeWriteIdx = (scopeWriteIdx + 1) % len;
+    if (scopeSampleCount < len) scopeSampleCount++;
+  }
+}
+
+function changeScopeWindow(val) {
+  const n = parseInt(val, 10) || 3000;
+  scopeMaxSamples = n;
+  chBuf = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
+  scopeWriteIdx = 0;
+  scopeSampleCount = 0;
+}
+
+function changeScopeScale(val) {
+  scopeFixedScale = parseFloat(val) || 0;
+}
+
+function togglePauseScope() {
+  scopePaused = !scopePaused;
+  const btn = document.getElementById('btnPauseScope');
+  if (btn) {
+    btn.textContent = scopePaused ? 'Tiếp tục' : 'Tạm dừng';
+    btn.classList.toggle('paused', scopePaused);
+  }
+}
+
+function clearScopeBuffer() {
+  const n = scopeMaxSamples;
+  chBuf = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
+  scopeWriteIdx = 0;
+  scopeSampleCount = 0;
+}
+
+function drawScopeLoop() {
+  const canvas = document.getElementById('semgScopeCanvas');
+  if (canvas) {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(300, Math.floor(rect.width));
+    const h = Math.max(240, Math.floor(rect.height));
+
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+
+    const ctx = canvas.getContext('2d');
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // Dark medical oscilloscope background
+    ctx.fillStyle = '#0b1120';
+    ctx.fillRect(0, 0, w, h);
+
+    const laneH = h / 3;
+    const colors = ['#38bdf8', '#34d399', '#c084fc'];
+    const labels = ['CH1 (GPIO34)', 'CH2 (GPIO35)', 'CH3 (GPIO32)'];
+    const statIds = ['statCh1', 'statCh2', 'statCh3'];
+    const N = chBuf[0].length;
+    const startIdx = scopeSampleCount < N ? 0 : scopeWriteIdx;
+
+    // Vertical time gridlines (every 0.5s)
+    const numSec = N / 1000;
+    const steps = numSec * 2;
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.1)';
+    ctx.lineWidth = 1;
+    for (let g = 1; g < steps; g++) {
+      const gx = (g / steps) * w;
+      ctx.beginPath();
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, h);
+      ctx.stroke();
+    }
+
+    for (let ch = 0; ch < 3; ch++) {
+      const top = ch * laneH;
+      const mid = top + laneH * 0.5;
+
+      // Lane separator & zero baseline
+      if (ch > 0) {
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+        ctx.beginPath();
+        ctx.moveTo(0, top);
+        ctx.lineTo(w, top);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(0, mid);
+      ctx.lineTo(w, mid);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Compute min, max, Vpp for channel
+      const buf = chBuf[ch];
+      let minV = 1e9;
+      let maxV = -1e9;
+      for (let i = 0; i < scopeSampleCount; i++) {
+        const v = buf[i];
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+      if (scopeSampleCount === 0) {
+        minV = 0;
+        maxV = 0;
+      }
+      const vpp = maxV - minV;
+      const statEl = document.getElementById(statIds[ch]);
+      if (statEl) {
+        statEl.textContent = `Vpp: ${vpp.toFixed(0)} µV`;
+      }
+
+      let halfSpan = scopeFixedScale > 0 ? scopeFixedScale : Math.max(80, Math.max(Math.abs(minV), Math.abs(maxV)) * 1.2);
+      const yScale = (laneH * 0.43) / halfSpan;
+
+      // Draw waveform polyline (pixel-column min/max decimation so peaks never alias!)
+      if (scopeSampleCount > 1) {
+        ctx.strokeStyle = colors[ch];
+        ctx.lineWidth = 1.35;
+        ctx.beginPath();
+
+        if (N <= w * 1.5) {
+          for (let i = 0; i < N; i++) {
+            const val = i < scopeSampleCount ? buf[(startIdx + i) % N] : 0;
+            const x = (i / (N - 1)) * w;
+            const y = Math.max(top + 3, Math.min(top + laneH - 3, mid - val * yScale));
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+        } else {
+          const spp = N / w;
+          for (let px = 0; px < w; px++) {
+            const s0 = Math.floor(px * spp);
+            const s1 = Math.min(N, Math.floor((px + 1) * spp) + 1);
+            let lo = 1e9;
+            let hi = -1e9;
+            for (let k = s0; k < s1; k++) {
+              const val = k < scopeSampleCount ? buf[(startIdx + k) % N] : 0;
+              if (val < lo) lo = val;
+              if (val > hi) hi = val;
+            }
+            const yHi = Math.max(top + 3, Math.min(top + laneH - 3, mid - hi * yScale));
+            const yLo = Math.max(top + 3, Math.min(top + laneH - 3, mid - lo * yScale));
+            if (px === 0) ctx.moveTo(px, yHi);
+            else ctx.lineTo(px, yHi);
+            if (yLo !== yHi) ctx.lineTo(px, yLo);
+          }
+        }
+        ctx.stroke();
+      }
+
+      // Scale label inside lane corner
+      ctx.fillStyle = 'rgba(203, 213, 225, 0.72)';
+      ctx.font = '600 11px ui-monospace, Consolas, monospace';
+      ctx.fillText(`${labels[ch]}  (±${Math.round(halfSpan)} µV)`, 10, top + 16);
+    }
+
+    ctx.restore();
+  }
+  requestAnimationFrame(drawScopeLoop);
+}
+
+/* ==========================================================================
+   2. AI GESTURE VISUALIZER & TELEMETRY
+   ========================================================================== */
 const HAND_SVGS = {
   RESTING: `
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -20,37 +208,31 @@ const HAND_SVGS = {
       <path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"/>
       <path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"/>
       <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 13"/>
-    </svg>
-  `,
+    </svg>`,
   FIST: `
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <path d="M7 11V7a2 2 0 0 1 2-2h0a2 2 0 0 1 2 2v4"/>
       <path d="M11 10V6a2 2 0 0 1 2-2h0a2 2 0 0 1 2 2v4"/>
       <path d="M15 11V7a2 2 0 0 1 2-2h0a2 2 0 0 1 2 2v4"/>
       <path d="M5 11a2 2 0 0 1 2-2h11a3 3 0 0 1 3 3v4a6 6 0 0 1-6 6H9a4 4 0 0 1-4-4V11z"/>
-      <path d="M5 14h15"/>
-      <path d="M5 17h12"/>
-    </svg>
-  `,
+      <path d="M5 14h15"/><path d="M5 17h12"/>
+    </svg>`,
   OPEN_HAND: `
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <path d="M18 11V6a2 2 0 0 0-4 0v5"/>
       <path d="M14 10V4a2 2 0 0 0-4 0v7"/>
       <path d="M10 10.5V6a2 2 0 0 0-4 0v8"/>
       <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>
-    </svg>
-  `,
+    </svg>`,
   POINTING: `
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <path d="M10 12V3a2 2 0 1 1 4 0v9"/>
       <path d="M14 9a2 2 0 0 1 2 2v1"/>
       <path d="M16 11a2 2 0 0 1 2 2v2"/>
       <path d="M18 12a2 2 0 0 1 2 2v2a6 6 0 0 1-6 6h-2c-2.8 0-4.5-.86-5.99-2.34l-2.6-2.6a2 2 0 0 1 2.83-2.82L10 14"/>
-    </svg>
-  `
+    </svg>`
 };
 
-// Vector 15 đặc trưng trích xuất từ tâm cụm thực tế trong tập dataset 300 trials
 const SIM_PRESETS = {
   RESTING:   [0.001347, 0.002253, 0.265422, 75.0, 133.0, 0.001073, 0.001286, 0.223943, 62.0, 90.0, 0.000911, 0.001153, 0.238625, 92.0, 104.0],
   FIST:      [0.014540, 0.021677, 1.848793, 47.0,  91.0, 0.006135, 0.008134, 0.931958, 41.0, 91.0, 0.004038, 0.005197, 0.674616, 54.0,  94.0],
@@ -58,7 +240,6 @@ const SIM_PRESETS = {
   POINTING:  [0.016521, 0.020724, 2.022189, 41.0,  92.0, 0.027749, 0.036268, 3.174164, 35.0, 65.0, 0.021207, 0.027706, 3.095427, 43.0,  67.0]
 };
 
-// Render Micro Telemetry cho 1 Kênh (MAV, RMS, WL kèm mini bar; ZC, SSC dạng chip)
 function renderChannelTelemetry(slotId, feats, offset) {
   const container = document.getElementById(slotId);
   if (!container) return;
@@ -76,72 +257,53 @@ function renderChannelTelemetry(slotId, feats, offset) {
   container.innerHTML = `
     <div class="metric-micro-row">
       <span class="metric-micro-tag">MAV</span>
-      <div class="metric-micro-track"><div class="metric-micro-fill" style="width: ${mavPct.toFixed(1)}%"></div></div>
-      <span class="metric-micro-val">${mav.toFixed(5)}</span>
+      <div class="metric-micro-track"><div class="metric-micro-fill" style="width:${mavPct.toFixed(1)}%"></div></div>
+      <span class="metric-micro-val">${mav.toFixed(4)}</span>
     </div>
     <div class="metric-micro-row">
       <span class="metric-micro-tag">RMS</span>
-      <div class="metric-micro-track"><div class="metric-micro-fill" style="width: ${rmsPct.toFixed(1)}%"></div></div>
-      <span class="metric-micro-val">${rms.toFixed(5)}</span>
+      <div class="metric-micro-track"><div class="metric-micro-fill" style="width:${rmsPct.toFixed(1)}%"></div></div>
+      <span class="metric-micro-val">${rms.toFixed(4)}</span>
     </div>
     <div class="metric-micro-row">
       <span class="metric-micro-tag">WL</span>
-      <div class="metric-micro-track"><div class="metric-micro-fill" style="width: ${wlPct.toFixed(1)}%"></div></div>
-      <span class="metric-micro-val">${wl.toFixed(3)}</span>
+      <div class="metric-micro-track"><div class="metric-micro-fill" style="width:${wlPct.toFixed(1)}%"></div></div>
+      <span class="metric-micro-val">${wl.toFixed(2)}</span>
     </div>
     <div class="freq-chips-row">
-      <div class="freq-chip"><span>Zero-Cross (ZC)</span><strong>${zc.toFixed(0)}</strong></div>
-      <div class="freq-chip"><span>Slope-Change (SSC)</span><strong>${ssc.toFixed(0)}</strong></div>
-    </div>
-  `;
+      <div class="freq-chip"><span>ZC</span><strong>${zc.toFixed(0)}</strong></div>
+      <div class="freq-chip"><span>SSC</span><strong>${ssc.toFixed(0)}</strong></div>
+    </div>`;
 }
 
-// Cập nhật Vòng tròn Radial Confidence Gauge
 function updateRadialConfidence(conf) {
   const pct = Math.max(0, Math.min(1, conf));
   const circle = document.getElementById('radialCircle');
   const text = document.getElementById('radialPercent');
-  const offset = RADIAL_CIRCUMFERENCE - (pct * RADIAL_CIRCUMFERENCE);
-
+  const offset = RADIAL_CIRCUMFERENCE - pct * RADIAL_CIRCUMFERENCE;
   if (circle) {
     circle.style.strokeDashoffset = offset.toFixed(1);
     circle.style.stroke = pct >= 0.75 ? '#2563eb' : '#f59e0b';
   }
-  if (text) {
-    text.textContent = `${Math.round(pct * 100)}%`;
-  }
+  if (text) text.textContent = `${Math.round(pct * 100)}%`;
 }
 
-// Cập nhật Hero Gesture Visualizer
-function updateHeroGesture(label, action, conf) {
+function updateHeroGesture(stableLabel, rawLabel, conf) {
   const titleEl = document.getElementById('heroGestureText');
-  const actionEl = document.getElementById('heroActionPill');
+  const rawEl = document.getElementById('heroRawSub');
   const svgSlot = document.getElementById('handSvgSlot');
   const avatarBox = document.getElementById('handAvatarBox');
 
-  const cleanLabel = (label || 'RESTING').toUpperCase();
+  const cleanLabel = (stableLabel || 'RESTING').toUpperCase();
   if (titleEl) titleEl.textContent = cleanLabel;
-  if (actionEl) actionEl.textContent = `Lệnh: ${action || 'IDLE_HOLD'}`;
-
-  if (svgSlot) {
-    svgSlot.innerHTML = HAND_SVGS[cleanLabel] || HAND_SVGS.RESTING;
-  }
-
-  if (avatarBox) {
-    if (cleanLabel !== 'RESTING') {
-      avatarBox.classList.add('active-gesture');
-    } else {
-      avatarBox.classList.remove('active-gesture');
-    }
-  }
-
+  if (rawEl) rawEl.textContent = `Raw tức thời: ${(rawLabel || 'RESTING').toUpperCase()}`;
+  if (svgSlot) svgSlot.innerHTML = HAND_SVGS[cleanLabel] || HAND_SVGS.RESTING;
+  if (avatarBox) avatarBox.classList.toggle('active-gesture', cleanLabel !== 'RESTING');
   updateRadialConfidence(conf);
 }
 
-// Cập nhật Trạng thái Hiệu Chuẩn 2 Bước (MVC / Baseline)
 function renderCalibrationUI(calib) {
   if (!calib) return;
-
   const calibBadge = document.getElementById('calibBadge');
   const progressBox = document.getElementById('calibProgressBox');
   const stepTitle = document.getElementById('calibStepTitle');
@@ -154,7 +316,6 @@ function renderCalibrationUI(calib) {
   const isCalibrated = !!calib.is_calibrated;
   const progress = calib.progress || 0;
 
-  // Cập nhật Badge
   if (calibBadge) {
     if (state === 'RESTING') {
       calibBadge.textContent = '1. Đo Baseline...';
@@ -163,7 +324,7 @@ function renderCalibrationUI(calib) {
       calibBadge.textContent = '2. Đo MVC Peak...';
       calibBadge.className = 'calib-status-badge mvc';
     } else if (isCalibrated) {
-      calibBadge.textContent = 'Calibrated (Active)';
+      calibBadge.textContent = 'Đã Hiệu Chuẩn';
       calibBadge.className = 'calib-status-badge calibrated';
     } else {
       calibBadge.textContent = 'Factory Scale';
@@ -171,14 +332,13 @@ function renderCalibrationUI(calib) {
     }
   }
 
-  // Cập nhật Progress Box
   if (progressBox) {
     if (state === 'RESTING' || state === 'MVC') {
       progressBox.style.display = 'block';
       if (stepTitle) {
         stepTitle.textContent = state === 'RESTING'
-          ? 'Bước 1: Giữ tay nghỉ thả lỏng (3s)...'
-          : 'Bước 2: Nắm tay co cơ tối đa MVC (3s)...';
+          ? 'Bước 1: Giữ tay thả lỏng (3s)...'
+          : 'Bước 2: Nắm chặt tay tối đa MVC (3s)...';
       }
       if (progressBar) progressBar.style.width = `${Math.min(100, Math.max(0, progress))}%`;
       if (progressText) progressText.textContent = `${progress}%`;
@@ -187,282 +347,127 @@ function renderCalibrationUI(calib) {
     }
   }
 
-  // Cập nhật Hệ số Gain sau khi hiệu chuẩn
   if (metricsSummary) {
     if (isCalibrated && calib.gains) {
       metricsSummary.style.display = 'grid';
-      const g1 = document.getElementById('gainCh1');
-      const g2 = document.getElementById('gainCh2');
-      const g3 = document.getElementById('gainCh3');
-      if (g1) g1.textContent = `${calib.gains[0].toFixed(2)}x`;
-      if (g2) g2.textContent = `${calib.gains[1].toFixed(2)}x`;
-      if (g3) g3.textContent = `${calib.gains[2].toFixed(2)}x`;
+      document.getElementById('gainCh1').textContent = `${calib.gains[0].toFixed(2)}x`;
+      document.getElementById('gainCh2').textContent = `${calib.gains[1].toFixed(2)}x`;
+      document.getElementById('gainCh3').textContent = `${calib.gains[2].toFixed(2)}x`;
     } else {
       metricsSummary.style.display = 'none';
     }
   }
 
-  // Cập nhật Nút Bắt đầu
   if (btnStart) {
-    if (state === 'RESTING' || state === 'MVC') {
-      btnStart.disabled = true;
-      btnStart.querySelector('span').textContent = 'Đang đo...';
-    } else {
-      btnStart.disabled = false;
-      btnStart.querySelector('span').textContent = 'Bắt Đầu Hiệu Chuẩn (6s)';
-    }
+    btnStart.disabled = (state === 'RESTING' || state === 'MVC');
+    btnStart.querySelector('span').textContent = btnStart.disabled ? 'Đang đo...' : 'Bắt Đầu Hiệu Chuẩn (6s)';
   }
 }
 
-// Cập nhật Timeline Closed-Loop Handshake ACK
-function renderClosedLoopACK(ack) {
-  if (!ack) return;
-
-  currentCmdId = ack.cmd_id || 0;
-  const cmdTag = document.getElementById('ackCmdTag');
-  if (cmdTag) cmdTag.textContent = `cmd #${currentCmdId}`;
-
-  const step1 = document.getElementById('stepDispatched');
-  const conn1 = document.getElementById('conn1');
-  const step2 = document.getElementById('stepExecuting');
-  const conn2 = document.getElementById('conn2');
-  const step3 = document.getElementById('stepConfirmed');
-  const ackStatusLabel = document.getElementById('ackStatusLabel');
-  const ackLatencyLabel = document.getElementById('ackLatencyLabel');
-
-  if (!step1 || !step2 || !step3 || !conn1 || !conn2) return;
-
-  step1.className = 'loop-step';
-  conn1.className = 'loop-connector';
-  step2.className = 'loop-step';
-  conn2.className = 'loop-connector';
-  step3.className = 'loop-step';
-
-  const status = ack.status || 'IDLE';
-
-  if (status === 'DISPATCHED') {
-    step1.className = 'loop-step active dispatched';
-    if (ackStatusLabel) ackStatusLabel.textContent = '3. Chờ phản hồi';
-    if (ackLatencyLabel) ackLatencyLabel.textContent = 'Đang phát tín hiệu...';
-  } else if (status === 'EXECUTING') {
-    step1.className = 'loop-step active dispatched';
-    conn1.className = 'loop-connector active';
-    step2.className = 'loop-step active executing';
-    if (ackStatusLabel) ackStatusLabel.textContent = '3. Đang thực thi';
-    if (ackLatencyLabel) ackLatencyLabel.textContent = `Tại ${ack.target || 'End Device'}`;
-  } else if (status === 'CONFIRMED') {
-    step1.className = 'loop-step active dispatched';
-    conn1.className = 'loop-connector active';
-    step2.className = 'loop-step active dispatched';
-    conn2.className = 'loop-connector active';
-    step3.className = 'loop-step active confirmed';
-    if (ackStatusLabel) ackStatusLabel.textContent = '3. CONFIRMED';
-    if (ackLatencyLabel) ackLatencyLabel.textContent = `Độ trễ: ${ack.exec_time_ms || 0}ms`;
-  } else if (status === 'TIMEOUT') {
-    step1.className = 'loop-step active dispatched';
-    conn1.className = 'loop-connector active';
-    step2.className = 'loop-step active dispatched';
-    conn2.className = 'loop-connector active';
-    step3.className = 'loop-step active timeout';
-    if (ackStatusLabel) ackStatusLabel.textContent = '3. TIMEOUT (>600ms)';
-    if (ackLatencyLabel) ackLatencyLabel.textContent = 'Mất kết nối thiết bị';
-  } else {
-    if (ackStatusLabel) ackStatusLabel.textContent = '3. Sẵn sàng';
-    if (ackLatencyLabel) ackLatencyLabel.textContent = 'Chờ lệnh tiếp theo';
-  }
-}
-
-// Render toàn bộ UI từ JSON state
 function renderAll(data) {
   if (!data) return;
 
-  // 1. Header & Engine Info
   const engineInfo = document.getElementById('engineInfo');
   if (engineInfo) {
-    engineInfo.textContent = `Engine: ${data.engine} • Uptime: ${data.uptime_sec}s`;
+    engineInfo.textContent = `${data.engine} • PC IP: ${data.server_ip || '127.0.0.1'}:${data.udp_port || 5005} • Uptime: ${data.uptime_sec}s`;
   }
 
-  const mqttChip = document.getElementById('mqttChip');
-  const mqttText = document.getElementById('mqttStatusText');
-  if (mqttChip && mqttText) {
-    if (data.mqtt_connected) {
-      mqttChip.className = 'status-chip online';
-      mqttText.textContent = 'MQTT Broker: Sẵn sàng (Port 1883)';
+  // Auto-populate PC LAN IP in ESP32 setup modal once
+  if (!isServerIpSynced && data.server_ip && data.server_ip !== '127.0.0.1') {
+    isServerIpSynced = true;
+    const ipInput = document.getElementById('provIp');
+    if (ipInput) ipInput.value = data.server_ip;
+  }
+
+  // ESP32 Live Wi-Fi UDP Status Pill
+  const espChip = document.getElementById('espStatusChip');
+  const espText = document.getElementById('espStatusText');
+  const rateBadge = document.getElementById('scopeRateBadge');
+  if (espChip && espText && data.esp) {
+    if (data.esp.online) {
+      espChip.className = 'status-chip online';
+      espText.textContent = `ESP32 Online (${data.esp.ip} • ${data.esp.rate_hz} Hz)`;
+      if (rateBadge) rateBadge.textContent = `${data.esp.rate_hz || 1000} Hz Live • Bandpass 20–450 Hz`;
     } else {
-      mqttChip.className = 'status-chip';
-      mqttText.textContent = 'MQTT Broker: Đang thử kết nối lại...';
+      espChip.className = 'status-chip';
+      espText.textContent = `ESP32: Chờ gói UDP :${data.udp_port || 5005}`;
     }
   }
 
-  const uptimeText = document.getElementById('uptimeText');
-  if (uptimeText) uptimeText.textContent = `Uptime: ${data.uptime_sec}s`;
+  const totalRxBadge = document.getElementById('totalRxBadge');
+  if (totalRxBadge) totalRxBadge.textContent = `Đã xử lý: ${data.total_rx || 0} cửa sổ`;
 
-  // 2. Slim Metric Strip
-  const kpiEndDevOnline = document.getElementById('kpiEndDevOnline');
-  const kpiEndDevTotal = document.getElementById('kpiEndDevTotal');
-  const kpiSensorOnline = document.getElementById('kpiSensorOnline');
-  const kpiSensorTotal = document.getElementById('kpiSensorTotal');
-  const kpiTotalRx = document.getElementById('kpiTotalRx');
-  const kpiLastDev = document.getElementById('kpiLastDev');
-  const kpiTotalTx = document.getElementById('kpiTotalTx');
+  if (data.latest) {
+    updateHeroGesture(data.latest.stable_label, data.latest.raw_label, data.latest.conf);
 
-  if (kpiEndDevOnline) kpiEndDevOnline.textContent = data.enddev_online;
-  if (kpiEndDevTotal) kpiEndDevTotal.textContent = data.enddev_total;
-  if (kpiSensorOnline) kpiSensorOnline.textContent = data.sensor_online;
-  if (kpiSensorTotal) kpiSensorTotal.textContent = data.sensor_total;
-  if (kpiTotalRx) kpiTotalRx.textContent = data.total_rx;
-  if (kpiLastDev) kpiLastDev.textContent = data.latest.sensor_id ? `(${data.latest.sensor_id})` : 'gói';
-  if (kpiTotalTx) kpiTotalTx.textContent = data.total_tx;
+    const activeSensorLabel = document.getElementById('activeSensorLabel');
+    const activeSeqLabel = document.getElementById('activeSeqLabel');
+    if (activeSensorLabel) activeSensorLabel.textContent = `Nguồn: ${data.latest.sensor_id || 'chờ dữ liệu'}`;
+    if (activeSeqLabel) activeSeqLabel.textContent = `seq #${data.latest.seq || 0}`;
 
-  // 3. Focal Hero Stage
-  const currentAction = (data.config && data.config.actions) ? data.config.actions[data.latest.stable_gesture] : 'IDLE_HOLD';
-  updateHeroGesture(data.latest.stable_label, currentAction, data.latest.conf);
+    const probs = data.latest.probs || [0, 0, 0, 0];
+    let maxIdx = 0;
+    let maxP = -1;
+    for (let i = 0; i < 4; i++) {
+      if (probs[i] > maxP) {
+        maxP = probs[i];
+        maxIdx = i;
+      }
+      const pct = (probs[i] * 100).toFixed(1);
+      const pctEl = document.getElementById(`pct${i}`);
+      const fillEl = document.getElementById(`fill${i}`);
+      const itemEl = document.getElementById(`probItem${i}`);
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      if (fillEl) fillEl.style.width = `${pct}%`;
+      if (itemEl) itemEl.classList.remove('winner');
+    }
+    const winnerEl = document.getElementById(`probItem${maxIdx}`);
+    if (winnerEl) winnerEl.classList.add('winner');
 
-  const activeSensorLabel = document.getElementById('activeSensorLabel');
-  const activeSeqLabel = document.getElementById('activeSeqLabel');
-  if (activeSensorLabel) activeSensorLabel.textContent = `Sensor: ${data.latest.sensor_id || 'none'}`;
-  if (activeSeqLabel) activeSeqLabel.textContent = `seq #${data.latest.seq}`;
+    const feats = data.latest.features || [];
+    renderChannelTelemetry('ch1Metrics', feats, 0);
+    renderChannelTelemetry('ch2Metrics', feats, 5);
+    renderChannelTelemetry('ch3Metrics', feats, 10);
+  }
 
-  // 4. Calibration & Closed-Loop ACK
   renderCalibrationUI(data.calib);
-  renderClosedLoopACK(data.ack);
 
-  // 5. MLP Probabilities Bar List
-  const probs = data.latest.probs || [0, 0, 0, 0];
-  let maxIdx = 0;
-  let maxP = -1;
-  for (let i = 0; i < 4; i++) {
-    if (probs[i] > maxP) {
-      maxP = probs[i];
-      maxIdx = i;
-    }
-    const pct = (probs[i] * 100).toFixed(1);
-    const pctEl = document.getElementById(`pct${i}`);
-    const fillEl = document.getElementById(`fill${i}`);
-    const itemEl = document.getElementById(`probItem${i}`);
-    if (pctEl) pctEl.textContent = `${pct}%`;
-    if (fillEl) fillEl.style.width = `${pct}%`;
-    if (itemEl) itemEl.classList.remove('winner');
-  }
-  const winnerEl = document.getElementById(`probItem${maxIdx}`);
-  if (winnerEl) winnerEl.classList.add('winner');
-
-  // 6. Telemetry 15 Features (3 Kênh)
-  const feats = data.latest.features || [];
-  renderChannelTelemetry('ch1Metrics', feats, 0);
-  renderChannelTelemetry('ch2Metrics', feats, 5);
-  renderChannelTelemetry('ch3Metrics', feats, 10);
-
-  // 7. Cột 1: Danh sách Thiết bị
-  const devContainer = document.getElementById('deviceListContainer');
-  const fleetBadge = document.getElementById('fleetBadge');
-  const devCount = (data.devices || []).length;
-  if (fleetBadge) fleetBadge.textContent = `${devCount} thiết bị`;
-
-  if (devContainer) {
-    if (!data.devices || data.devices.length === 0) {
-      devContainer.innerHTML = '<div class="empty-state">Chưa có thiết bị nào trong mạng</div>';
-    } else {
-      devContainer.innerHTML = data.devices.map(d => {
-        const isOnline = d.online;
-        const roleClass = d.role === 'SENSOR_MCU' ? 'sensor' : 'enddev';
-        const roleName = d.role === 'SENSOR_MCU' ? 'Sensor ESP32' : 'End Device';
-        return `
-          <div class="device-item-card">
-            <div class="dev-row-top">
-              <span class="dev-name">${d.id}</span>
-              <span class="dev-role-badge ${roleClass}">${roleName}</span>
-            </div>
-            <div class="dev-row-bottom">
-              <span class="dev-status-pill ${isOnline ? 'online' : 'offline'}">
-                ● ${isOnline ? 'ONLINE' : 'OFFLINE'}
-              </span>
-              <span class="dev-action-desc">${d.status || 'Active'}</span>
-            </div>
-          </div>
-        `;
-      }).join('');
-    }
-  }
-
-  // 8. Cột 1: Đồng bộ Form Config lần đầu
   if (!isConfigSynced && data.config) {
     isConfigSynced = true;
     const confInput = document.getElementById('confInput');
     const confDisplay = document.getElementById('confDisplay');
     const voteInput = document.getElementById('voteInput');
     const voteDisplay = document.getElementById('voteDisplay');
-
     if (confInput) confInput.value = data.config.conf_threshold;
     if (confDisplay) confDisplay.textContent = data.config.conf_threshold.toFixed(2);
     if (voteInput) voteInput.value = data.config.vote_window;
     if (voteDisplay) voteDisplay.textContent = `${data.config.vote_window} gói`;
-
-    if (data.config.actions) {
-      for (let i = 0; i < 4; i++) {
-        const actInput = document.getElementById(`act${i}`);
-        if (actInput) actInput.value = data.config.actions[i] || '';
-      }
-    }
-  }
-
-  // 9. Cột 3: Nhật Ký Gói Tin (Log Stream Feed)
-  const logContainer = document.getElementById('logStreamContainer');
-  if (logContainer) {
-    if (!data.logs || data.logs.length === 0) {
-      logContainer.innerHTML = '<div class="empty-state">Chưa nhận gói tin sEMG nào...</div>';
-    } else {
-      logContainer.innerHTML = data.logs.map(lg => {
-        let badgeClass = 'rest';
-        if (lg.stable_label === 'FIST') badgeClass = 'fist';
-        else if (lg.stable_label === 'OPEN_HAND') badgeClass = 'open';
-        else if (lg.stable_label === 'POINTING') badgeClass = 'point';
-
-        return `
-          <div class="log-entry-row">
-            <div class="log-left">
-              <span class="log-time">${lg.time}</span>
-              <span class="log-dev">${lg.device_id}</span>
-              <span class="log-seq">#${lg.seq}</span>
-            </div>
-            <div class="log-right">
-              <span class="log-badge-gesture ${badgeClass}">${lg.stable_label}</span>
-              <span class="log-conf">${(lg.conf * 100).toFixed(0)}%</span>
-            </div>
-          </div>
-        `;
-      }).join('');
-    }
   }
 }
 
-// Fetch State Fallback qua REST
-async function fetchServerState() {
-  try {
-    const res = await fetch(`${API_BASE}/api/state`);
-    if (!res.ok) throw new Error('API offline');
-    const data = await res.json();
-    renderAll(data);
-  } catch (err) {
-    const engineInfo = document.getElementById('engineInfo');
-    if (engineInfo) engineInfo.textContent = 'Mất kết nối với C Server (Hãy chạy .\\run_server.bat)';
-    const mqttChip = document.getElementById('mqttChip');
-    if (mqttChip) mqttChip.className = 'status-chip';
-    const mqttStatusText = document.getElementById('mqttStatusText');
-    if (mqttStatusText) mqttStatusText.textContent = 'MQTT Broker: Disconnected';
-  }
-}
-
-// Quản lý Chế độ Truyền nhận (SSE vs Polling)
+/* ==========================================================================
+   3. SSE STREAM (STATE + REAL-TIME 1000 HZ WAVEFORM)
+   ========================================================================== */
 function setTransportMode(mode) {
   const tag = document.getElementById('sseTransportTag');
   if (!tag) return;
   if (mode === 'sse') {
-    tag.textContent = 'SSE Active (<2ms)';
+    tag.textContent = 'SSE Live';
     tag.className = 'version-tag sse-active';
   } else {
-    tag.textContent = 'HTTP Poll (300ms)';
+    tag.textContent = 'HTTP Poll';
     tag.className = 'version-tag sse-polling';
+  }
+}
+
+async function fetchServerState() {
+  try {
+    const res = await fetch(`${API_BASE}/api/state`);
+    if (!res.ok) throw new Error('offline');
+    renderAll(await res.json());
+  } catch (_err) {
+    const engineInfo = document.getElementById('engineInfo');
+    if (engineInfo) engineInfo.textContent = 'Mất kết nối C Server — Hãy chạy Server\\run_server.bat';
   }
 }
 
@@ -470,7 +475,7 @@ function startPolling() {
   if (pollingTimer) return;
   setTransportMode('poll');
   fetchServerState();
-  pollingTimer = setInterval(fetchServerState, 300);
+  pollingTimer = setInterval(fetchServerState, 400);
 }
 
 function stopPolling() {
@@ -480,96 +485,62 @@ function stopPolling() {
   }
 }
 
-// Khởi tạo SSE Stream Kết Nối Trực Tiếp Sockets C Server
 function initSSE() {
   if (typeof EventSource === 'undefined') {
     startPolling();
     return;
   }
-
   try {
     if (eventSource) {
       eventSource.close();
       eventSource = null;
     }
-
     eventSource = new EventSource(`${API_BASE}/api/stream`);
-
     eventSource.onopen = () => {
       stopPolling();
       setTransportMode('sse');
     };
-
-    eventSource.onmessage = (event) => {
+    eventSource.onmessage = (ev) => {
       try {
-        const data = JSON.parse(event.data);
-        renderAll(data);
-      } catch (err) {
-        console.error('Error parsing SSE JSON:', err);
-      }
+        renderAll(JSON.parse(ev.data));
+      } catch (_e) {}
     };
-
+    eventSource.addEventListener('wave', (ev) => {
+      try {
+        const pkt = JSON.parse(ev.data);
+        if (pkt && pkt.w) pushWaveSamples(pkt.w);
+      } catch (_e) {}
+    });
     eventSource.onerror = () => {
       if (eventSource) {
         eventSource.close();
         eventSource = null;
       }
       startPolling();
-      // Thử kết nối lại SSE sau 3 giây
       setTimeout(initSSE, 3000);
     };
-  } catch (err) {
+  } catch (_err) {
     startPolling();
   }
 }
 
-// Bắt Đầu / Reset Hiệu Chuẩn Người Dùng
+/* ==========================================================================
+   4. CALIBRATION, CONFIG & SYNTHETIC PREVIEW TEST
+   ========================================================================== */
 async function startCalibration() {
-  try {
-    await fetch(`${API_BASE}/api/calibrate/start`, { method: 'POST' });
-  } catch (err) {
-    console.warn('Calibration start error', err);
-  }
+  try { await fetch(`${API_BASE}/api/calibrate/start`, { method: 'POST' }); } catch (_e) {}
 }
 
 async function resetCalibration() {
-  try {
-    await fetch(`${API_BASE}/api/calibrate/reset`, { method: 'POST' });
-  } catch (err) {
-    console.warn('Calibration reset error', err);
-  }
+  try { await fetch(`${API_BASE}/api/calibrate/reset`, { method: 'POST' }); } catch (_e) {}
 }
 
-// Giả lập Phản hồi ACK từ End Device (Robotic Arm / Laptop App)
-async function simulateEndDeviceAck() {
-  try {
-    await fetch(`${API_BASE}/api/end_device/ack`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        device_id: 'end_mcu_arm_01',
-        cmd_id: currentCmdId,
-        exec_time_ms: 42,
-        status: 'COMPLETED'
-      })
-    });
-  } catch (err) {
-    console.warn('ACK simulation error', err);
-  }
-}
-
-// Lưu Cấu hình xuống C Server qua HTTP POST /api/config
 async function saveConfig(e) {
   e.preventDefault();
   const payload = {
     conf_threshold: parseFloat(document.getElementById('confInput').value),
-    vote_window: parseInt(document.getElementById('voteInput').value, 10),
-    action_0: document.getElementById('act0').value.trim(),
-    action_1: document.getElementById('act1').value.trim(),
-    action_2: document.getElementById('act2').value.trim(),
-    action_3: document.getElementById('act3').value.trim()
+    vote_window: parseInt(document.getElementById('voteInput').value, 10)
   };
-
   const statusToast = document.getElementById('saveStatus');
   try {
     const res = await fetch(`${API_BASE}/api/config`, {
@@ -577,50 +548,282 @@ async function saveConfig(e) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-    if (res.ok) {
-      statusToast.textContent = '✓ Đã cập nhật thành công vào C Server!';
-      setTimeout(() => { statusToast.textContent = ''; }, 2500);
+    if (res.ok && statusToast) {
+      statusToast.textContent = '✓ Đã lưu tham số!';
+      setTimeout(() => { statusToast.textContent = ''; }, 2000);
     }
-  } catch (err) {
-    statusToast.textContent = '✗ Không kết nối được C Server!';
+  } catch (_err) {
+    if (statusToast) statusToast.textContent = '✗ Lỗi kết nối Server!';
   }
 }
 
-// Gửi mẫu sEMG mô phỏng
 async function sendSimGesture(presetName) {
   const f = SIM_PRESETS[presetName] || SIM_PRESETS.RESTING;
-  simSequence++;
-  const payload = {
-    device_id: 'esp32_sim_gui',
-    seq: simSequence,
-    f: f
+
+  // Inject synthetic 200ms waveform preview onto scope so user sees immediate wave feedback
+  const ampMap = {
+    RESTING: [18, 14, 15],
+    FIST: [260, 95, 70],
+    OPEN_HAND: [85, 340, 310],
+    POINTING: [230, 380, 290]
   };
-  try {
-    await fetch(`${API_BASE}/api/simulate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-  } catch (err) {
-    console.warn('Simulation error', err);
+  const amps = ampMap[presetName] || ampMap.RESTING;
+  const synth = [];
+  for (let n = 0; n < 250; n++) {
+    const env = presetName === 'RESTING' ? 1.0 : Math.sin((Math.PI * n) / 250);
+    synth.push([
+      (Math.random() - 0.5) * 2 * amps[0] * env,
+      (Math.random() - 0.5) * 2 * amps[1] * env,
+      (Math.random() - 0.5) * 2 * amps[2] * env
+    ]);
+  }
+  pushWaveSamples(synth);
+
+  // Send enough windows to clear vote debounce immediately
+  const voteN = parseInt(document.getElementById('voteInput').value, 10) || 5;
+  for (let k = 0; k < voteN; k++) {
+    simSequence++;
+    try {
+      await fetch(`${API_BASE}/api/simulate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id: 'web_sim_test', seq: simSequence, f })
+      });
+    } catch (_e) {}
   }
 }
 
-// Thêm End Device mới
-async function registerEndDevice() {
-  const input = document.getElementById('newEndDevId');
-  const devId = (input && input.value.trim()) || 'arm_robot_02';
-  try {
-    await fetch(`${API_BASE}/api/end_device`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: devId, status: 'ONLINE_READY' })
-    });
-    if (input) input.value = '';
-  } catch (err) {
-    console.warn('Device register error', err);
+/* ==========================================================================
+   5. BLINKER-STYLE WEB SERIAL ESP32 PROVISIONING (CHROME / EDGE)
+   ========================================================================== */
+let serialPort = null;
+let serialReader = null;
+let serialKeepReading = false;
+let serialLineBuf = '';
+let scannedSsids = [];
+
+function openEspModal() {
+  document.getElementById('espModal').style.display = 'flex';
+}
+
+function closeEspModal() {
+  document.getElementById('espModal').style.display = 'none';
+}
+
+function toggleProvPass() {
+  const inp = document.getElementById('provPass');
+  const btn = event.currentTarget;
+  if (inp.type === 'password') {
+    inp.type = 'text';
+    btn.textContent = 'Ẩn';
+  } else {
+    inp.type = 'password';
+    btn.textContent = 'Hiện';
   }
 }
 
-// Khởi chạy SSE Stream ngay khi load trang
+function provLog(msg) {
+  const box = document.getElementById('provConsole');
+  if (!box) return;
+  const ts = new Date().toLocaleTimeString('vi-VN', { hour12: false });
+  box.textContent += `\n[${ts}] ${msg}`;
+  box.scrollTop = box.scrollHeight;
+}
+
+function setSerialConnectedUI(connected) {
+  const btnConn = document.getElementById('btnSerialConnect');
+  const btnScan = document.getElementById('btnScanWifi');
+  const btnCheck = document.getElementById('btnCheckEsp');
+  const btnReset = document.getElementById('btnResetEsp');
+  const btnSend = document.getElementById('btnSendProvision');
+  const badge = document.getElementById('serialPortBadge');
+
+  btnScan.disabled = !connected;
+  btnCheck.disabled = !connected;
+  if (btnReset) btnReset.disabled = !connected;
+  btnSend.disabled = !connected;
+
+  if (connected) {
+    btnConn.textContent = '🔌 Ngắt Cổng USB';
+    btnConn.classList.add('connected');
+    badge.textContent = 'USB 921600 Ready';
+  } else {
+    btnConn.textContent = '🔌 1. Chọn Cổng USB ESP32';
+    btnConn.classList.remove('connected');
+    badge.textContent = 'Chưa mở cổng USB';
+  }
+}
+
+function handleSerialLine(line) {
+  if (!line) return;
+  // Ignore high-speed 1kHz CSV numeric lines ("123,-45,67") so console stays clean
+  if (/^-?\d+,-?\d+,-?\d+$/.test(line)) return;
+
+  if (line.startsWith('WIFI_AP|')) {
+    const parts = line.split('|');
+    const ssid = parts[1] || '';
+    const rssi = parts[2] || '';
+    if (ssid && !scannedSsids.some(x => x.ssid === ssid)) {
+      scannedSsids.push({ ssid, rssi });
+      renderApChips();
+    }
+    provLog(`  + Tìm thấy 2.4G: "${ssid}" (${rssi} dBm)`);
+  } else if (line === 'WIFI_SCAN_DONE') {
+    provLog(`✓ Quét hoàn tất (${scannedSsids.length} mạng 2.4G). Bấm vào tên mạng ở trên để chọn!`);
+  } else if (line.startsWith('WIFI_CFG|')) {
+    const p = line.split('|');
+    const st = p[4] === '1' ? 'ĐÃ KẾT NỐI' : 'CHƯA KẾT NỐI';
+    provLog(`📡 ESP32 Config: SSID="${p[1]}" | Đích=${p[2]}:${p[3]} | ${st} | IP=${p[5]}`);
+  } else if (line.startsWith('WIFI_ACK|OK')) {
+    provLog(`✓ Đã lưu NVS (${line}) -> ESP32 đang khởi động lại để vào Wi-Fi...`);
+  } else if (line.startsWith('WIFI_ACK|ERR')) {
+    provLog(`✗ Lỗi lưu cấu hình: ${line}`);
+  } else {
+    const clean = line.replace(/\x1b\[[0-9;]*m/g, '');
+    if (clean.length > 0) {
+      provLog(`[ESP32] ${clean}`);
+      if (clean.includes('Wi-Fi Connected!')) {
+        provLog('🎉 KẾT NỐI WI-FI THÀNH CÔNG! Bạn có thể đóng bảng này và rút cáp USB.');
+      }
+    }
+  }
+}
+
+function renderApChips() {
+  const box = document.getElementById('scannedApBox');
+  const container = document.getElementById('apChipsContainer');
+  if (!box || !container) return;
+  if (scannedSsids.length === 0) {
+    box.style.display = 'none';
+    return;
+  }
+  box.style.display = 'block';
+  container.innerHTML = '';
+  scannedSsids.forEach(item => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ap-chip';
+    btn.textContent = `${item.ssid} (${item.rssi} dBm)`;
+    btn.onclick = () => {
+      document.getElementById('provSsid').value = item.ssid;
+      provLog(`Đã chọn mạng: "${item.ssid}"`);
+    };
+    container.appendChild(btn);
+  });
+}
+
+async function readSerialLoop() {
+  const decoder = new TextDecoder();
+  while (serialPort && serialPort.readable && serialKeepReading) {
+    serialReader = serialPort.readable.getReader();
+    try {
+      while (true) {
+        const { value, done } = await serialReader.read();
+        if (done) break;
+        if (value) {
+          serialLineBuf += decoder.decode(value, { stream: true });
+          let nlIdx;
+          while ((nlIdx = serialLineBuf.indexOf('\n')) >= 0) {
+            const line = serialLineBuf.slice(0, nlIdx).replace(/\r/g, '').trim();
+            serialLineBuf = serialLineBuf.slice(nlIdx + 1);
+            handleSerialLine(line);
+          }
+          if (serialLineBuf.length > 4096) serialLineBuf = '';
+        }
+      }
+    } catch (_err) {
+      break;
+    } finally {
+      try { serialReader.releaseLock(); } catch (_e) {}
+      serialReader = null;
+    }
+  }
+}
+
+async function toggleWebSerial() {
+  if (!('serial' in navigator)) {
+    provLog('✗ Trình duyệt này không hỗ trợ Web Serial! Hãy mở http://localhost:8080 bằng Chrome hoặc Microsoft Edge.');
+    return;
+  }
+
+  if (serialPort) {
+    serialKeepReading = false;
+    try { if (serialReader) await serialReader.cancel(); } catch (_e) {}
+    try { await serialPort.close(); } catch (_e) {}
+    serialPort = null;
+    setSerialConnectedUI(false);
+    provLog('Đã ngắt cổng USB.');
+    return;
+  }
+
+  try {
+    serialPort = await navigator.serial.requestPort();
+    await serialPort.open({ baudRate: 921600 });
+    // CRITICAL for ESP32-S DevKit: release DTR & RTS so auto-reset transistor does NOT hold EN low!
+    await serialPort.setSignals({ dataTerminalReady: false, requestToSend: false });
+    serialKeepReading = true;
+    setSerialConnectedUI(true);
+    provLog('✓ Đã mở cổng USB ESP32 @ 921600 baud (DTR/RTS released)! Đang đọc trạng thái...');
+    readSerialLoop();
+    setTimeout(() => { queryEspStatus(); }, 250);
+  } catch (err) {
+    serialPort = null;
+    setSerialConnectedUI(false);
+    provLog(`✗ Không mở được cổng COM (hãy đóng Arduino/idf.py monitor nếu đang mở): ${err.message}`);
+  }
+}
+
+async function resetEspViaUsb() {
+  if (!serialPort) return;
+  try {
+    provLog('🔄 Đang gửi xung Reset (EN) xuống ESP32...');
+    await serialPort.setSignals({ dataTerminalReady: false, requestToSend: true });
+    await new Promise(r => setTimeout(r, 100));
+    await serialPort.setSignals({ dataTerminalReady: false, requestToSend: false });
+  } catch (err) {
+    provLog(`✗ Lỗi Reset: ${err.message}`);
+  }
+}
+
+async function writeSerialCmd(cmdStr) {
+  if (!serialPort || !serialPort.writable) {
+    provLog('✗ Chưa kết nối cổng USB!');
+    return;
+  }
+  const writer = serialPort.writable.getWriter();
+  try {
+    await writer.write(new TextEncoder().encode(cmdStr + '\n'));
+  } finally {
+    writer.releaseLock();
+  }
+}
+
+async function scanEspWifi() {
+  scannedSsids = [];
+  renderApChips();
+  provLog('🔍 Đang yêu cầu ESP32 quét các mạng Wi-Fi 2.4 GHz (~2-3 giây)...');
+  await writeSerialCmd('WIFI_SCAN');
+}
+
+async function queryEspStatus() {
+  provLog('📡 Đang đọc cấu hình hiện tại từ ESP32...');
+  await writeSerialCmd('WIFI_GET');
+}
+
+async function sendWifiProvision() {
+  const ssid = document.getElementById('provSsid').value.trim();
+  const pass = document.getElementById('provPass').value;
+  const ip = document.getElementById('provIp').value.trim();
+  const port = document.getElementById('provPort').value.trim() || '5005';
+
+  if (!ssid || !ip) {
+    provLog('✗ Vui lòng điền đầy đủ SSID và IP Máy tính!');
+    return;
+  }
+  provLog(`🚀 Đang gửi cấu hình Wi-Fi "${ssid}" -> ${ip}:${port} xuống NVS ESP32...`);
+  await writeSerialCmd(`WIFI_SET|${ssid}|${pass}|${ip}|${port}`);
+}
+
+/* Boot studio */
+requestAnimationFrame(drawScopeLoop);
 initSSE();

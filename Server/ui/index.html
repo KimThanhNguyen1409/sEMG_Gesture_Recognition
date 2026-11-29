@@ -3,246 +3,169 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>sEMG IoT Gesture Control Center — Production Grade</title>
+  <title>sEMG Gesture Studio — Real-time Scope &amp; AI</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <!-- 1. Header / Topbar -->
+  <!-- 1. Topbar (Blinker-style Device Hub Header) -->
   <header class="app-header">
     <div class="brand-cluster">
       <div class="brand-symbol">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M18 8a3 3 0 0 0-3-3 3 3 0 0 0-3 3v8a3 3 0 0 1-3 3 3 3 0 0 1-3-3V7a2 2 0 0 1 4 0v6"/>
-          <path d="M18 11a3 3 0 0 1 3 3v2a6 6 0 0 1-6 6h-2"/>
+          <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
         </svg>
       </div>
       <div>
         <div class="brand-title-row">
-          <h1>sEMG IoT Control Center</h1>
-          <span class="version-tag" id="sseTransportTag">SSE Stream &lt;2ms</span>
+          <h1>sEMG Gesture Studio</h1>
+          <span class="version-tag sse-active" id="sseTransportTag">SSE Live</span>
         </div>
         <p class="brand-sub" id="engineInfo">Đang kết nối C Server Backend (http://localhost:8080)...</p>
       </div>
     </div>
 
     <div class="header-status-group">
-      <div class="status-chip" id="mqttChip">
-        <span class="status-indicator" id="mqttDot"></span>
-        <span id="mqttStatusText">MQTT Broker: Đang kết nối...</span>
+      <div class="status-chip" id="espStatusChip">
+        <span class="status-indicator" id="espStatusDot"></span>
+        <span id="espStatusText">ESP32: Chờ tín hiệu Wi-Fi...</span>
       </div>
-      <div class="status-chip neutral" id="uptimeChip">
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-        <span id="uptimeText">Uptime: 0s</span>
-      </div>
+
+      <button class="btn-connect-esp" id="btnOpenEspModal" onclick="openEspModal()">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 12.55a11 11 0 0 1 14.08 0"/>
+          <path d="M1.42 9a16 16 0 0 1 21.16 0"/>
+          <path d="M8.53 16.11a6 6 0 0 1 6.95 0"/>
+          <line x1="12" y1="20" x2="12.01" y2="20"/>
+        </svg>
+        <span>Quét &amp; Kết nối ESP32</span>
+      </button>
     </div>
   </header>
 
-  <!-- 2. Slim Metric Strip (KPIs) -->
-  <section class="metric-strip">
-    <div class="metric-tile">
-      <div class="metric-icon blue">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-      </div>
-      <div class="metric-content">
-        <span class="metric-label">End Devices (Đích)</span>
-        <div class="metric-num"><strong id="kpiEndDevOnline">0</strong><span class="metric-den">/<span id="kpiEndDevTotal">0</span></span></div>
-      </div>
-    </div>
+  <!-- 2. Main 2-Column Workspace: [Left: 3-CH Oscilloscope + Features] | [Right: Gesture AI + Calibration] -->
+  <main class="studio-grid">
 
-    <div class="metric-tile">
-      <div class="metric-icon emerald">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-      </div>
-      <div class="metric-content">
-        <span class="metric-label">sEMG Sensor (ESP32)</span>
-        <div class="metric-num"><strong id="kpiSensorOnline">0</strong><span class="metric-den">/<span id="kpiSensorTotal">0</span></span></div>
-      </div>
-    </div>
+    <!-- CỘT TRÁI: ĐỒ THỊ SÓNG sEMG 3 KÊNH REAL-TIME + ĐẶC TRƯNG TÍN HIỆU -->
+    <section class="col-scope">
+      <div class="card scope-card">
+        <div class="card-header scope-header">
+          <div class="header-label-group">
+            <h2>Đồ Thị Sóng sEMG 3 Kênh</h2>
+            <span class="live-tag" id="scopeRateBadge">1000 Hz • Bandpass 20–450 Hz</span>
+          </div>
 
-    <div class="metric-tile">
-      <div class="metric-icon purple">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-      </div>
-      <div class="metric-content">
-        <span class="metric-label">Tổng Gói Nhận (Rx)</span>
-        <div class="metric-num"><strong id="kpiTotalRx">0</strong><span class="metric-unit" id="kpiLastDev">gói</span></div>
-      </div>
-    </div>
+          <div class="scope-controls">
+            <label class="ctrl-inline">
+              <span>Cửa sổ</span>
+              <select id="scopeWinSelect" onchange="changeScopeWindow(this.value)">
+                <option value="2000">2 giây</option>
+                <option value="3000" selected>3 giây</option>
+                <option value="5000">5 giây</option>
+              </select>
+            </label>
 
-    <div class="metric-tile">
-      <div class="metric-icon amber">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-      </div>
-      <div class="metric-content">
-        <span class="metric-label">Lệnh Điều Khiển (Tx)</span>
-        <div class="metric-num"><strong id="kpiTotalTx">0</strong><span class="metric-unit">lệnh</span></div>
-      </div>
-    </div>
-  </section>
+            <label class="ctrl-inline">
+              <span>Biên độ</span>
+              <select id="scopeScaleSelect" onchange="changeScopeScale(this.value)">
+                <option value="0" selected>Auto Scale</option>
+                <option value="150">±150 µV</option>
+                <option value="400">±400 µV</option>
+                <option value="1000">±1000 µV</option>
+                <option value="2500">±2500 µV</option>
+              </select>
+            </label>
 
-  <!-- 3. Main Workspace: Mission Control 3 Cột -->
-  <main class="mission-control-grid">
+            <button class="btn-scope-tool" id="btnPauseScope" onclick="togglePauseScope()">Tạm dừng</button>
+            <button class="btn-scope-tool" onclick="clearScopeBuffer()">Xóa</button>
+          </div>
+        </div>
 
-    <!-- CỘT 1: Quản lý Thiết bị (Fleet) + Hiệu chuẩn (Calibration) + Tùy chỉnh (Config) -->
-    <aside class="col-panel col-fleet">
-      <!-- 1.1 Danh sách Thiết bị -->
-      <section class="card">
+        <!-- Thanh chỉ số nhanh từng kênh (DC / Vpp / RMS) -->
+        <div class="scope-legend-strip">
+          <div class="legend-item ch1">
+            <span class="ch-dot ch1"></span>
+            <strong>CH1 (GPIO34 • Flexor)</strong>
+            <span class="legend-stat" id="statCh1">Vpp: 0 µV</span>
+          </div>
+          <div class="legend-item ch2">
+            <span class="ch-dot ch2"></span>
+            <strong>CH2 (GPIO35 • Extensor)</strong>
+            <span class="legend-stat" id="statCh2">Vpp: 0 µV</span>
+          </div>
+          <div class="legend-item ch3">
+            <span class="ch-dot ch3"></span>
+            <strong>CH3 (GPIO32 • Ngón tay)</strong>
+            <span class="legend-stat" id="statCh3">Vpp: 0 µV</span>
+          </div>
+        </div>
+
+        <!-- Canvas Oscilloscope 60 FPS -->
+        <div class="scope-canvas-wrap">
+          <canvas id="semgScopeCanvas"></canvas>
+        </div>
+      </div>
+
+      <!-- Đặc trưng Hudgins 3 kênh (Gọn ngang 3 cột) -->
+      <div class="card features-card">
         <div class="card-header">
           <div class="header-label-group">
-            <h2>Thiết Bị Kết Nối</h2>
-            <span class="badge-count" id="fleetBadge">0 thiết bị</span>
+            <h2>Đặc Trưng Tín Hiệu Thời Gian Thực</h2>
+            <span class="hudgins-tag">15 Hudgins TD5 (Cửa sổ 200 ms)</span>
           </div>
+          <span class="channel-count" id="totalRxBadge">Đã xử lý: 0 cửa sổ</span>
         </div>
 
-        <div class="device-quick-add">
-          <input type="text" id="newEndDevId" placeholder="Tên ID (vd: arm_robot_01)">
-          <button class="btn-icon-add" onclick="registerEndDevice()" title="Thêm / Ping End Device">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            <span>Thêm</span>
-          </button>
-        </div>
-
-        <div class="device-list" id="deviceListContainer">
-          <div class="empty-state">Đang tải danh sách thiết bị...</div>
-        </div>
-      </section>
-
-      <!-- 1.2 Tầng Hiệu Chuẩn Động 2 Bước (MVC / Baseline Calibration) -->
-      <section class="card calib-card">
-        <div class="card-header">
-          <div class="header-label-group">
-            <h2>Hiệu Chuẩn Người Dùng</h2>
-            <span class="calib-status-badge" id="calibBadge">Factory Scale</span>
-          </div>
-        </div>
-
-        <p class="calib-tip-text">Đo đạc đường nền nghỉ (3s) &amp; co cơ tối đa MVC (3s) để chuẩn hóa biên độ theo từng bắp tay.</p>
-
-        <!-- Trạng thái tiến trình hiệu chuẩn -->
-        <div class="calib-progress-box" id="calibProgressBox" style="display: none;">
-          <div class="calib-step-header">
-            <span class="calib-step-title" id="calibStepTitle">Bước 1: Giữ tay nghỉ thả lỏng...</span>
-            <span class="calib-step-pct" id="calibProgressText">0%</span>
-          </div>
-          <div class="calib-bar-track">
-            <div class="calib-bar-fill" id="calibProgressBar" style="width: 0%;"></div>
-          </div>
-        </div>
-
-        <div class="calib-metrics-summary" id="calibMetricsSummary" style="display: none;">
-          <div class="calib-metric-col">
-            <span>Ch1 Gain</span>
-            <strong id="gainCh1">1.0x</strong>
-          </div>
-          <div class="calib-metric-col">
-            <span>Ch2 Gain</span>
-            <strong id="gainCh2">1.0x</strong>
-          </div>
-          <div class="calib-metric-col">
-            <span>Ch3 Gain</span>
-            <strong id="gainCh3">1.0x</strong>
-          </div>
-        </div>
-
-        <div class="calib-btn-group">
-          <button class="btn-calib-start" id="btnStartCalib" onclick="startCalibration()">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
-            <span>Bắt Đầu Hiệu Chuẩn (6s)</span>
-          </button>
-          <button class="btn-calib-reset" onclick="resetCalibration()" title="Khôi phục mặc định">
-            <span>Reset</span>
-          </button>
-        </div>
-      </section>
-
-      <!-- 1.3 Cấu hình Thông số Server -->
-      <section class="card config-card">
-        <div class="card-header">
-          <div class="header-label-group">
-            <h2>Tùy Chỉnh Server</h2>
-            <span class="live-tag">Live Sync</span>
-          </div>
-        </div>
-
-        <form id="configForm" onsubmit="saveConfig(event)">
-          <div class="slider-group">
-            <div class="slider-header">
-              <label for="confInput">Ngưỡng Tự Tin (Threshold)</label>
-              <span class="slider-value" id="confDisplay">0.75</span>
+        <div class="channels-grid-3">
+          <div class="channel-card">
+            <div class="ch-title-bar">
+              <div class="ch-dot ch1"></div>
+              <h4>CH1 • Cơ Gấp (Flexor)</h4>
             </div>
-            <input type="range" id="confInput" min="0.40" max="0.98" step="0.01" value="0.75"
-                   oninput="document.getElementById('confDisplay').textContent = parseFloat(this.value).toFixed(2)">
-            <span class="slider-desc">Bảo vệ: Nếu xác suất &lt; ngưỡng sẽ tự động giữ RESTING.</span>
+            <div class="ch-metrics" id="ch1Metrics"></div>
           </div>
 
-          <div class="slider-group">
-            <div class="slider-header">
-              <label for="voteInput">Cửa Sổ Biểu Quyết (Debounce)</label>
-              <span class="slider-value" id="voteDisplay">3 gói</span>
+          <div class="channel-card">
+            <div class="ch-title-bar">
+              <div class="ch-dot ch2"></div>
+              <h4>CH2 • Cơ Duỗi (Extensor)</h4>
             </div>
-            <input type="range" id="voteInput" min="1" max="8" step="1" value="3"
-                   oninput="document.getElementById('voteDisplay').textContent = this.value + ' gói'">
-            <span class="slider-desc">Cần N cửa sổ liên tiếp đồng nhất mới chốt gửi lệnh MQTT.</span>
+            <div class="ch-metrics" id="ch2Metrics"></div>
           </div>
 
-          <div class="action-map-section">
-            <span class="section-micro-label">Ánh Xạ Lệnh Thực Thi Xuống End Device</span>
-            <div class="action-map-rows">
-              <div class="action-row">
-                <span class="act-gesture-tag">0 • REST</span>
-                <input type="text" id="act0" value="IDLE_HOLD">
-              </div>
-              <div class="action-row">
-                <span class="act-gesture-tag">1 • FIST</span>
-                <input type="text" id="act1" value="GRIP_CLOSE">
-              </div>
-              <div class="action-row">
-                <span class="act-gesture-tag">2 • OPEN</span>
-                <input type="text" id="act2" value="HAND_RELEASE">
-              </div>
-              <div class="action-row">
-                <span class="act-gesture-tag">3 • POINT</span>
-                <input type="text" id="act3" value="CURSOR_CLICK">
-              </div>
+          <div class="channel-card">
+            <div class="ch-title-bar">
+              <div class="ch-dot ch3"></div>
+              <h4>CH3 • Cơ Ngón (Brachioradialis)</h4>
             </div>
+            <div class="ch-metrics" id="ch3Metrics"></div>
           </div>
+        </div>
+      </div>
+    </section>
 
-          <button type="submit" class="btn-primary" id="btnSaveConfig">
-            <span>Cập Nhật Vào C Server</span>
-          </button>
-          <div class="save-toast" id="saveStatus"></div>
-        </form>
-      </section>
-    </aside>
-
-
-    <!-- CỘT 2: Tâm điểm Thị giác (Focal Stage) - Hero Visualizer + Closed-Loop ACK + Xác suất MLP -->
-    <main class="col-panel col-hero">
+    <!-- CỘT PHẢI: DỰ ĐOÁN GESTURE AI + HIỆU CHUẨN & CẤU HÌNH -->
+    <aside class="col-ai">
+      <!-- Card 1: Dự đoán Gesture Thời gian thực -->
       <section class="card hero-stage-card">
         <div class="stage-top-meta">
           <div class="meta-stream-tag">
-            <span class="meta-pulse"></span>
-            <span id="activeSensorLabel">Sensor: Chờ gói sEMG...</span>
+            <span class="meta-pulse" id="streamPulseDot"></span>
+            <span id="activeSensorLabel">Nguồn: Chờ dữ liệu...</span>
           </div>
           <div class="meta-seq" id="activeSeqLabel">seq #0</div>
         </div>
 
-        <!-- Hero Gesture Display (SVG Bàn tay + Gauge Tự Tin) -->
         <div class="hero-visualizer-box">
           <div class="hand-avatar-wrapper" id="handAvatarBox">
-            <div class="hand-svg-container" id="handSvgSlot">
-              <!-- SVG Bàn tay render động qua app.js -->
-            </div>
-            <div class="hand-glow-ring"></div>
+            <div class="hand-svg-container" id="handSvgSlot"></div>
           </div>
 
           <div class="hero-info">
-            <span class="hero-sublabel">Cử chỉ Nhận diện Thời gian thực</span>
+            <span class="hero-sublabel">Dự Đoán Cử Chỉ</span>
             <h2 class="hero-gesture-title" id="heroGestureText">RESTING</h2>
-            <div class="hero-action-pill" id="heroActionPill">Lệnh: IDLE_HOLD</div>
+            <span class="hero-raw-sub" id="heroRawSub">Raw tức thời: RESTING</span>
           </div>
 
-          <!-- Đồng hồ Gauge đo Độ tự tin Radial -->
           <div class="confidence-radial-box">
             <svg class="radial-svg" viewBox="0 0 100 100">
               <circle class="radial-bg" cx="50" cy="50" r="42"/>
@@ -255,54 +178,16 @@
           </div>
         </div>
 
-        <!-- Closed-Loop Handshake ACK Timeline Widget -->
-        <div class="closed-loop-card">
-          <div class="closed-loop-header">
-            <div class="loop-title-group">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-              <span>Vòng Lặp Phản Hồi 2 Chiều (Closed-Loop Handshake)</span>
-            </div>
-            <span class="loop-cmd-tag" id="ackCmdTag">cmd #0</span>
-          </div>
-
-          <div class="loop-stepper">
-            <div class="loop-step" id="stepDispatched">
-              <span class="step-dot"></span>
-              <div class="step-meta">
-                <strong>1. DISPATCHED</strong>
-                <span class="step-sub">Server phát lệnh</span>
-              </div>
-            </div>
-            <div class="loop-connector" id="conn1"></div>
-            <div class="loop-step" id="stepExecuting">
-              <span class="step-dot"></span>
-              <div class="step-meta">
-                <strong>2. EXECUTING</strong>
-                <span class="step-sub">End Device xử lý</span>
-              </div>
-            </div>
-            <div class="loop-connector" id="conn2"></div>
-            <div class="loop-step" id="stepConfirmed">
-              <span class="step-dot"></span>
-              <div class="step-meta">
-                <strong id="ackStatusLabel">3. CONFIRMED</strong>
-                <span class="step-sub" id="ackLatencyLabel">Độ trễ: 0ms</span>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 4 Thanh Xác Suất MLP Output -->
+        <!-- 4 Thanh Xác suất MLP -->
         <div class="probabilities-section">
           <div class="prob-header">
-            <h3>Xác Suất Đầu Ra Model MLP (TensorFlow Lite)</h3>
-            <span class="prob-subtext">C API Softmax Layer</span>
+            <h3>Xác Suất Dự Đoán (MLP 15→64→32→4)</h3>
           </div>
 
           <div class="prob-list">
             <div class="prob-item" id="probItem0">
               <div class="prob-meta">
-                <span class="prob-name">0 • RESTING (Nghỉ)</span>
+                <span class="prob-name">0 • RESTING (Thả lỏng)</span>
                 <span class="prob-pct" id="pct0">0.0%</span>
               </div>
               <div class="track-bar"><div class="fill-bar" id="fill0"></div></div>
@@ -310,7 +195,7 @@
 
             <div class="prob-item" id="probItem1">
               <div class="prob-meta">
-                <span class="prob-name">1 • FIST (Nắm Tay)</span>
+                <span class="prob-name">1 • FIST (Nắm tay)</span>
                 <span class="prob-pct" id="pct1">0.0%</span>
               </div>
               <div class="track-bar"><div class="fill-bar" id="fill1"></div></div>
@@ -318,7 +203,7 @@
 
             <div class="prob-item" id="probItem2">
               <div class="prob-meta">
-                <span class="prob-name">2 • OPEN_HAND (Xòe Tay)</span>
+                <span class="prob-name">2 • OPEN_HAND (Xòe tay)</span>
                 <span class="prob-pct" id="pct2">0.0%</span>
               </div>
               <div class="track-bar"><div class="fill-bar" id="fill2"></div></div>
@@ -326,7 +211,7 @@
 
             <div class="prob-item" id="probItem3">
               <div class="prob-meta">
-                <span class="prob-name">3 • POINTING (Chỉ Tay)</span>
+                <span class="prob-name">3 • POINTING (Chỉ tay)</span>
                 <span class="prob-pct" id="pct3">0.0%</span>
               </div>
               <div class="track-bar"><div class="fill-bar" id="fill3"></div></div>
@@ -334,88 +219,155 @@
           </div>
         </div>
 
-        <!-- Thanh Giả lập Test nhanh gói tin & ACK -->
+        <!-- Bắn thử nhanh không cần phần cứng -->
         <div class="simulator-strip">
-          <span class="sim-caption">Bắn thử mẫu sEMG:</span>
+          <span class="sim-caption">Test nhanh:</span>
           <div class="sim-pill-group">
             <button class="sim-pill" onclick="sendSimGesture('RESTING')">Rest</button>
             <button class="sim-pill primary" onclick="sendSimGesture('FIST')">Fist</button>
             <button class="sim-pill primary" onclick="sendSimGesture('OPEN_HAND')">Open</button>
             <button class="sim-pill primary" onclick="sendSimGesture('POINTING')">Point</button>
-            <button class="sim-pill success" onclick="simulateEndDeviceAck()" title="Giả lập End Device hoàn tất lệnh trong 42ms">
-              + Giả lập ACK (42ms)
-            </button>
-          </div>
-        </div>
-      </section>
-    </main>
-
-
-    <!-- CỘT 3: Telemetry 15 Đặc trưng sEMG 3 Kênh & Nhật ký Gói tin (Feed) -->
-    <aside class="col-panel col-telemetry">
-      <!-- 3.1 Telemetry 15 Đặc trưng Hudgins (3 Kênh) -->
-      <section class="card">
-        <div class="card-header">
-          <div class="header-label-group">
-            <h2>Telemetry 15 Đặc Trưng</h2>
-            <span class="hudgins-tag">Hudgins TD5</span>
-          </div>
-          <span class="channel-count">3 Kênh sEMG</span>
-        </div>
-
-        <div class="channels-stack">
-          <!-- Kênh 1 -->
-          <div class="channel-card">
-            <div class="ch-title-bar">
-              <div class="ch-dot ch1"></div>
-              <h4>Kênh 1: Cơ Gấp Cổ Tay (Flexor)</h4>
-            </div>
-            <div class="ch-metrics" id="ch1Metrics">
-              <!-- Render động qua app.js -->
-            </div>
-          </div>
-
-          <!-- Kênh 2 -->
-          <div class="channel-card">
-            <div class="ch-title-bar">
-              <div class="ch-dot ch2"></div>
-              <h4>Kênh 2: Cơ Duỗi Cổ Tay (Extensor)</h4>
-            </div>
-            <div class="ch-metrics" id="ch2Metrics">
-              <!-- Render động qua app.js -->
-            </div>
-          </div>
-
-          <!-- Kênh 3 -->
-          <div class="channel-card">
-            <div class="ch-title-bar">
-              <div class="ch-dot ch3"></div>
-              <h4>Kênh 3: Cơ Vận Động Ngón (Brachioradialis)</h4>
-            </div>
-            <div class="ch-metrics" id="ch3Metrics">
-              <!-- Render động qua app.js -->
-            </div>
           </div>
         </div>
       </section>
 
-      <!-- 3.2 Nhật ký Gói Tin Thời Gian Thực (Stream Log) -->
-      <section class="card log-card">
+      <!-- Card 2: Hiệu chuẩn người dùng (6s) + Tinh chỉnh ngưỡng -->
+      <section class="card calib-card">
         <div class="card-header">
           <div class="header-label-group">
-            <h2>Nhật Ký Gói Tin MQTT</h2>
-            <span class="live-dot-indicator"></span>
+            <h2>Hiệu Chuẩn &amp; Bộ Lọc Quyết Định</h2>
+            <span class="calib-status-badge" id="calibBadge">Factory Scale</span>
           </div>
-          <span class="log-capacity">20 gói gần nhất</span>
         </div>
 
-        <div class="log-stream-box" id="logStreamContainer">
-          <div class="empty-state">Chưa nhận gói tin sEMG nào...</div>
+        <p class="calib-tip-text">Đo nền thả lỏng (3s) &amp; nắm tay tối đa MVC (3s) để tự khớp biên độ cơ tay của từng người.</p>
+
+        <div class="calib-progress-box" id="calibProgressBox" style="display: none;">
+          <div class="calib-step-header">
+            <span class="calib-step-title" id="calibStepTitle">Bước 1: Giữ tay thả lỏng (3s)...</span>
+            <span class="calib-step-pct" id="calibProgressText">0%</span>
+          </div>
+          <div class="calib-bar-track">
+            <div class="calib-bar-fill" id="calibProgressBar" style="width: 0%;"></div>
+          </div>
         </div>
+
+        <div class="calib-metrics-summary" id="calibMetricsSummary" style="display: none;">
+          <div class="calib-metric-col"><span>Ch1 Gain</span><strong id="gainCh1">1.0x</strong></div>
+          <div class="calib-metric-col"><span>Ch2 Gain</span><strong id="gainCh2">1.0x</strong></div>
+          <div class="calib-metric-col"><span>Ch3 Gain</span><strong id="gainCh3">1.0x</strong></div>
+        </div>
+
+        <div class="calib-btn-group" style="margin-bottom: 1rem;">
+          <button class="btn-calib-start" id="btnStartCalib" onclick="startCalibration()">
+            <span>Bắt Đầu Hiệu Chuẩn (6s)</span>
+          </button>
+          <button class="btn-calib-reset" onclick="resetCalibration()">Reset</button>
+        </div>
+
+        <form id="configForm" onsubmit="saveConfig(event)" class="tuning-form">
+          <div class="slider-group">
+            <div class="slider-header">
+              <label for="confInput">Ngưỡng Tự Tin (Threshold)</label>
+              <span class="slider-value" id="confDisplay">0.75</span>
+            </div>
+            <input type="range" id="confInput" min="0.40" max="0.98" step="0.01" value="0.75"
+                   oninput="document.getElementById('confDisplay').textContent = parseFloat(this.value).toFixed(2)">
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-header">
+              <label for="voteInput">Cửa Sổ Biểu Quyết (Debounce)</label>
+              <span class="slider-value" id="voteDisplay">5 gói</span>
+            </div>
+            <input type="range" id="voteInput" min="1" max="8" step="1" value="5"
+                   oninput="document.getElementById('voteDisplay').textContent = this.value + ' gói'">
+          </div>
+
+          <button type="submit" class="btn-primary">Lưu Tham Số</button>
+          <div class="save-toast" id="saveStatus"></div>
+        </form>
       </section>
     </aside>
-
   </main>
+
+  <!-- 3. MODAL KẾT NỐI & QUÉT WI-FI ESP32 (KIỂU BLINKER — WEB SERIAL API) -->
+  <div class="modal-backdrop" id="espModal" style="display: none;" onclick="if(event.target===this) closeEspModal()">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <div>
+          <h3>⚡ Thiết Lập &amp; Kết Nối ESP32-S (Blinker Provisioning)</h3>
+          <p class="modal-sub">Cắm cáp USB lần đầu để quét Wi-Fi 2.4G &amp; lưu vào NVS Flash. Xong rút cáp chạy không dây!</p>
+        </div>
+        <button class="btn-close-modal" onclick="closeEspModal()">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Bước 1: Chọn cổng COM ngay trên Chrome / Edge -->
+        <div class="prov-step-bar">
+          <button class="btn-serial-connect" id="btnSerialConnect" onclick="toggleWebSerial()">
+            🔌 1. Chọn Cổng USB ESP32
+          </button>
+          <button class="btn-serial-action" id="btnScanWifi" onclick="scanEspWifi()" disabled>
+            🔍 Quét Wi-Fi 2.4G
+          </button>
+          <button class="btn-serial-action" id="btnCheckEsp" onclick="queryEspStatus()" disabled>
+            📡 Đọc Trạng Thái
+          </button>
+          <button class="btn-serial-action" id="btnResetEsp" onclick="resetEspViaUsb()" disabled>
+            🔄 Reset ESP32
+          </button>
+          <span class="serial-badge" id="serialPortBadge">Chưa mở cổng USB</span>
+        </div>
+
+        <!-- Danh sách mạng Wi-Fi 2.4G quét được (Click 1 chạm để chọn) -->
+        <div class="scanned-ap-box" id="scannedApBox" style="display: none;">
+          <span class="micro-title">Mạng Wi-Fi 2.4 GHz tìm thấy quanh ESP32 (chọn 1 mạng):</span>
+          <div class="ap-chips" id="apChipsContainer"></div>
+        </div>
+
+        <!-- Form nhập SSID / Password / Server IP -->
+        <div class="prov-form-grid">
+          <div class="form-field">
+            <label>Tên Wi-Fi 2.4 GHz (SSID)</label>
+            <input type="text" id="provSsid" value="Nha Tre 2.4G" placeholder="Nhập hoặc bấm Quét Wi-Fi 2.4G...">
+          </div>
+
+          <div class="form-field">
+            <label>Mật khẩu Wi-Fi</label>
+            <div class="pass-input-wrap">
+              <input type="password" id="provPass" value="01684306403" placeholder="Mật khẩu Wi-Fi">
+              <button type="button" class="btn-eye" onclick="toggleProvPass()">Hiện</button>
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label>IP Máy tính nhận sóng (PC LAN IP)</label>
+            <input type="text" id="provIp" value="192.168.1.13">
+          </div>
+
+          <div class="form-field">
+            <label>Cổng UDP</label>
+            <input type="number" id="provPort" value="5005">
+          </div>
+        </div>
+
+        <button class="btn-provision-submit" id="btnSendProvision" onclick="sendWifiProvision()" disabled>
+          🚀 2. Nạp Cấu Hình Wi-Fi Xuống ESP32 &amp; Khởi Động Kết Nối
+        </button>
+
+        <!-- Console Log trực tiếp từ ESP32 -->
+        <div class="prov-console" id="provConsole">
+[Hướng dẫn] Mở trang này bằng Chrome hoặc Edge -> Bấm "1. Chọn Cổng USB ESP32" -> "Quét Wi-Fi 2.4G" -> "2. Nạp Cấu Hình".
+        </div>
+
+        <div class="firewall-tip">
+          <span>Nếu ESP32 đã báo <b>Wi-Fi Connected</b> mà chưa thấy sóng lên Web, mở PowerShell (Admin) chạy 1 lần:</span>
+          <code>netsh advfirewall firewall add rule name="ESP32 sEMG UDP 5005" dir=in action=allow protocol=UDP localport=5005</code>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script src="app.js"></script>
 </body>

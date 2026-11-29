@@ -1,0 +1,75 @@
+* ============================================================================
+* EMG_Armband_3CH - Channel 1 Analog Front-End (AFE) SPICE Netlist
+* Extracted directly from hardware/EMG_Armband_3CH.kicad_sch
+*
+* Topology (3.3V Single-Supply, VREF = 1.65V, MCP6004 Rail-to-Rail Op-Amps):
+*   Stage 0: Input Protection (R21=150k, R22=150k) + Bias (R23=10M, R24=10M)
+*            + Unity Buffers (U4A, U4B)
+*   Stage 1: CCIA Differential Amplifier (U4C): C21=C22=100nF, C23=C24=2.2nF,
+*            R25=R26=22M -> G1 = 45.45x, fc_low = 3.29 Hz
+*   Stage 2: Active HPF + Gain (U4D): C25=100nF, R27=82k (fc = 19.41 Hz),
+*            R28=10k, R29=15k -> G2 = 2.5x  (Total Midband Gain = 113.64x / 41.11 dB)
+*   Stage 3: 2nd-Order Sallen-Key LPF (U7A): R30=R50=22k, C26=22nF, C27=10nF
+*            -> f0 = 487.55 Hz, Q = 0.742
+*
+* Run in LTspice / ngspice:
+*   AC Analysis (Bode Plot): .ac dec 100 0.5 10k  -> plot V(EMG_CH1)
+* ============================================================================
+
+* Power Supply & Virtual Ground VREF = 1.65V (R60=R61=100k, C60=10uF, U8A)
+VDD VDD 0 DC 3.3
+R60 VDD VREF_DIV 100k
+R61 VREF_DIV 0 100k
+C60 VREF_DIV 0 10u
+XU8A VREF_DIV VREF VREF VDD 0 OPAMP_MCP6004
+
+* Differential Test Input: 1 mV AC (1000 uV) + 50 mV Common-Mode 50 Hz
+VCM VCM_NODE 0 SIN(1.65 0.05 50)
+VDIFF_P EP1 VCM_NODE AC 0.5 SIN(0 0.5m 100)
+VDIFF_N EN1 VCM_NODE AC -0.5 SIN(0 -0.5m 100)
+
+* Stage 0: Input Protection & Biasing + Unity Buffers (U4A, U4B)
+R21 EN1 IN_BN1 150k
+R23 IN_BN1 VREF 10M
+R22 EP1 IN_BP1 150k
+R24 IN_BP1 VREF 10M
+XU4A IN_BN1 BUFN1 BUFN1 VDD 0 OPAMP_MCP6004
+XU4B IN_BP1 BUFP1 BUFP1 VDD 0 OPAMP_MCP6004
+
+* Stage 1: CCIA G = 45.45x (U4C)
+C21 BUFN1 CCIA_N1 100n
+C22 BUFP1 CCIA_P1 100n
+C23 CCIA_N1 S1_1 2.2n
+R25 CCIA_N1 S1_1 22M
+C24 CCIA_P1 VREF 2.2n
+R26 CCIA_P1 VREF 22M
+XU4C CCIA_P1 CCIA_N1 S1_1 VDD 0 OPAMP_MCP6004
+
+* Stage 2: HPF 19.41 Hz & Gain = 2.5x (U4D)
+C25 S1_1 HPF_IN1 100n
+R27 HPF_IN1 VREF 82k
+R28 STG2_FB1 VREF 10k
+R29 STG2_FB1 S2_1 15k
+XU4D HPF_IN1 STG2_FB1 S2_1 VDD 0 OPAMP_MCP6004
+
+* Stage 3: 2nd-Order Sallen-Key LPF 487.55 Hz, Q = 0.742 (U7A)
+R30 S2_1 LPF_MID1 22k
+R50 LPF_MID1 LPF_IN1 22k
+C26 LPF_MID1 EMG_CH1 22n
+C27 LPF_IN1 VREF 10n
+XU7A LPF_IN1 EMG_CH1 EMG_CH1 VDD 0 OPAMP_MCP6004
+
+* Behavioral MCP6004 Macro-Model (GBW = 1 MHz, Rail-to-Rail 25mV..VDD-25mV)
+.subckt OPAMP_MCP6004 INP INN OUT VP VN
+Rin INP INN 1T
+G1 0 INT INP INN 1e-3
+R1 INT 0 100Meg
+C1 INT 0 159p
+Bout OUT 0 V=min(V(VP)-0.025, max(V(VN)+0.025, V(INT)))
+.ends OPAMP_MCP6004
+
+* Analyses
+.ac dec 100 0.5 10k
+* .tran 0 0.1 0 100u
+
+.end
